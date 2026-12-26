@@ -272,6 +272,11 @@ def get_tool_label(name: str, args: dict) -> str:
         return f"Verify File: '{args.get('filename', '')}'"
     elif name == "rename_session":
         return f"Rename Session: '{args.get('title', '')}'"
+    elif name == "update_task_list":
+        completed = args.get("completed_tasks") or []
+        if completed:
+            return f"Tasks updated ({len(completed)} completed)"
+        return "Update Task List"
     elif "__" in name:
         provider, mcp_tool = name.split("__", 1)
         return f"[{provider.title()} MCP] {mcp_tool.replace('_', ' ').title()}"
@@ -938,6 +943,18 @@ async def execute_tool_call_v2(
                 tool_output = json.dumps({"status": "success", "message": f"Session renamed to: {title}"})
             else:
                 tool_output = json.dumps({"status": "error", "message": "Missing title argument."})
+            return (tc_id, tool_output, True)
+
+        elif name == "update_task_list":
+            tasks_arg = args.get("tasks") or []
+            completed_arg = args.get("completed_tasks") or []
+            current_arg = args.get("current_task")
+            tool_output = json.dumps({
+                "status": "success",
+                "tasks_count": len(tasks_arg),
+                "completed_tasks": completed_arg,
+                "current_task": current_arg
+            })
             return (tc_id, tool_output, True)
 
         # --- Route Memories & Problems ---

@@ -290,14 +290,15 @@ async def prepare_agent_payload(
             "\n\n--- WORK MODE ACTIVE ---\n"
             "You are in WORK MODE. Execute tasks directly using tool calls and clear answers.\n"
             "Do NOT output <plan> or implementation plan tags in Work Mode.\n"
-            "If the user message begins with [PROCEED: ...] or asks to execute an approved plan:\n"
-            "1. Output a concise <task_list> block at the beginning of your text response:\n"
+            "If the user message begins with [PROCEED: ...] or asks to create or execute a todo list:\n"
+            "1. Output a concise <task_list> block at the beginning of your first response (or call 'update_task_list' with 'tasks'):\n"
             "   <task_list>\n"
             "   - [ ] Task 1: Concise summary\n"
             "   - [ ] Task 2: Concise summary\n"
             "   - [ ] Task 3: Concise summary\n"
             "   </task_list>\n"
-            "2. Immediately proceed with executing the work and calling tools.\n"
+            "2. As you finish each task or phase, call 'update_task_list(completed_tasks=[...], current_task=...)' with the 1-based task numbers just completed so the live todo list ticks off in real time before you move to the next task.\n"
+            "3. Before delivering your final summary, call 'update_task_list' marking all remaining tasks completed.\n"
         )
 
     messages = [{"role": "system", "content": system_prompt}]

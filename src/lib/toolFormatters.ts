@@ -423,7 +423,21 @@ export function formatToolStep(tc: any): FormattedToolStep {
     };
   }
 
-  // ── 11. Generic Provider__Tool Handling ────────────────────────────────
+  // ── 11. Task List Progress ─────────────────────────────────────────────
+  if (cleanName === "update_task_list") {
+    const completed = Array.isArray(args.completed_tasks) ? args.completed_tasks.length : 0;
+    return {
+      id: stepId,
+      label: completed > 0 ? `Updated task list (${completed} completed)` : "Updated task list",
+      shortLabel: "Updating task list...",
+      status: "pending",
+      type: "tool",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  // ── 12. Generic Provider__Tool Handling ────────────────────────────────
   if (rawName.includes("__")) {
     const parts = rawName.split("__");
     const providerRaw = parts[0];

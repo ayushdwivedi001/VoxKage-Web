@@ -493,5 +493,31 @@ TOOLS_SCHEMA = [
                 "required": ["title"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_task_list",
+            "description": "Create or update the live Todo/Task list displayed above the user's chat input. Call this to initialize tasks (if not already emitted via <task_list>) or to tick off completed_tasks (1-based task numbers) and mark the next current_task in real time as you finish each step.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional full list of task descriptions when creating or replacing the todo list."
+                    },
+                    "completed_tasks": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "1-based task numbers that are now completed (e.g. [1, 2])."
+                    },
+                    "current_task": {
+                        "type": "integer",
+                        "description": "Optional 1-based task number currently in progress (e.g. 3)."
+                    }
+                }
+            }
+        }
     }
 ]

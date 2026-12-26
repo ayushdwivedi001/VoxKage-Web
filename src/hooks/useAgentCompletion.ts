@@ -133,7 +133,151 @@ export default function useAgentCompletion({
       console.warn("build_mode sync error:", err);
     }
   }, []);
-  const [activeTasks, setActiveTasks] = React.useState<any[]>([]);
+  const [sessionTasksMap, setSessionTasksMap] = React.useState<Record<string, any[]>>({});
+  const taskDismissTimersRef = React.useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
+  const setSessionTasks = React.useCallback((targetSessionId: string | null, updater: any[] | ((prev: any[]) => any[])) => {
+    if (!targetSessionId) return;
+    setSessionTasksMap((prevMap) => {
+      const currentList = prevMap[targetSessionId] || [];
+      const nextList = typeof updater === "function" ? updater(currentList) : updater;
+
+      if (taskDismissTimersRef.current[targetSessionId]) {
+        clearTimeout(taskDismissTimersRef.current[targetSessionId]);
+        delete taskDismissTimersRef.current[targetSessionId];
+      }
+
+      if (!nextList || nextList.length === 0) {
+        if (typeof window !== "undefined") {
+          localStorage.removeItem(`voxkage_tasks_${targetSessionId}`);
+        }
+        const copy = { ...prevMap };
+        delete copy[targetSessionId];
+        return copy;
+      }
+
+      if (typeof window !== "undefined") {
+        try {
+          localStorage.setItem(`voxkage_tasks_${targetSessionId}`, JSON.stringify(nextList));
+        } catch {}
+      }
+
+      if (nextList.every((t: any) => t.status === "completed")) {
+        taskDismissTimersRef.current[targetSessionId] = setTimeout(() => {
+          setSessionTasksMap((latestMap) => {
+            const copy = { ...latestMap };
+            delete copy[targetSessionId];
+            return copy;
+          });
+          if (typeof window !== "undefined") {
+            localStorage.removeItem(`voxkage_tasks_${targetSessionId}`);
+          }
+          delete taskDismissTimersRef.current[targetSessionId];
+        }, 2000);
+      }
+
+      return { ...prevMap, [targetSessionId]: nextList };
+    });
+  }, []);
+
+  React.useEffect(() => {
+    if (!currentSessionId || typeof window === "undefined") return;
+    setSessionTasksMap((prevMap) => {
+      if (prevMap[currentSessionId]) return prevMap;
+      try {
+        const saved = localStorage.getItem(`voxkage_tasks_${currentSessionId}`);
+        if (!saved) return prevMap;
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0 && !parsed.every((t: any) => t.status === "completed")) {
+          return { ...prevMap, [currentSessionId]: parsed };
+        }
+        localStorage.removeItem(`voxkage_tasks_${currentSessionId}`);
+      } catch {}
+      return prevMap;
+    });
+  }, [currentSessionId]);
+
+  const activeTasks = React.useMemo(
+    () => (currentSessionId ? sessionTasksMap[currentSessionId] || [] : []),
+    [currentSessionId, sessionTasksMap]
+  );
+
+  const setActiveTasks = React.useCallback(
+    (updater: any[] | ((prev: any[]) => any[])) => {
+      setSessionTasks(currentSessionId, updater);
+    },
+    [currentSessionId, setSessionTasks]
+  );
+
+  const parseTaskListBlock = (rawContent: string): any[] => {
+    const taskMatch = rawContent.match(/<task_list>([\s\S]*?)<\/task_list>/i);
+    if (!taskMatch) return [];
+    const lines = taskMatch[1].split("\n");
+    const parsedTasks: any[] = [];
+    lines.forEach((line, tIdx) => {
+      const trimmed = line.trim();
+      if (/^-\s*\[(?: |x|\/)\]/i.test(trimmed)) {
+        const isDone = /^-\s*\[x\]/i.test(trimmed);
+        const isInProg = /^-\s*\[\/\]/i.test(trimmed);
+        const taskText = trimmed.replace(/^-\s*\[(?: |x|\/)\]\s*/i, "").trim();
+        if (taskText) {
+          parsedTasks.push({
+            id: `task-${tIdx}-${Date.now()}`,
+            text: taskText,
+            status: isDone ? "completed" : isInProg ? "in_progress" : tIdx === 0 ? "in_progress" : "pending",
+          });
+        }
+      }
+    });
+    return parsedTasks;
+  };
+
+  const applyUpdateTaskListTool = (targetSessionId: string, tc: any) => {
+    if (!targetSessionId || tc?.function?.name !== "update_task_list") return;
+    let args: any = {};
+    try {
+      args = JSON.parse(tc.function.arguments || "{}");
+    } catch {
+      return;
+    }
+    const rawTasks: any[] | undefined = Array.isArray(args.tasks) ? args.tasks : undefined;
+    const completedNums: number[] = Array.isArray(args.completed_tasks) ? args.completed_tasks.map(Number) : [];
+    const currentNum: number | undefined = args.current_task !== undefined ? Number(args.current_task) : undefined;
+
+    setSessionTasks(targetSessionId, (prevTasks) => {
+      let next =
+        rawTasks && rawTasks.length > 0
+          ? rawTasks.map((t: any, idx: number) => ({
+              id: `task-${idx}-${Date.now()}`,
+              text: typeof t === "string" ? t : t?.text || t?.title || `Task ${idx + 1}`,
+              status: (idx === 0 ? "in_progress" : "pending") as "pending" | "in_progress" | "completed",
+            }))
+          : [...prevTasks];
+
+      if (next.length === 0) return next;
+
+      const completedSet = new Set(completedNums.filter((n) => Number.isFinite(n) && n >= 1));
+      next = next.map((t, idx) => {
+        const num = idx + 1;
+        if (completedSet.has(num)) {
+          return { ...t, status: "completed" as const };
+        }
+        if (currentNum !== undefined && num === currentNum && t.status !== "completed") {
+          return { ...t, status: "in_progress" as const };
+        }
+        return t;
+      });
+
+      if (currentNum === undefined && !next.some((t) => t.status === "in_progress")) {
+        const nextIdx = next.findIndex((t) => t.status === "pending");
+        if (nextIdx !== -1) {
+          next[nextIdx] = { ...next[nextIdx], status: "in_progress" as const };
+        }
+      }
+
+      return next;
+    });
+  };
   // Store real Word doc_state objects keyed by filename (e.g. "doc.docx" -> JSON string)
   const [wordArtifacts, setWordArtifacts] = React.useState<Map<string, string>>(new Map());
 
@@ -390,6 +534,7 @@ export default function useAgentCompletion({
         let loopCount = 0;
         const maxLoop = 12;
         const accumulatedCreatedFiles: Record<string, string> = {};
+        let lastParsedTaskXml = "";
         const controller = new AbortController();
         abortControllerRef.current = controller;
 
@@ -549,6 +694,16 @@ export default function useAgentCompletion({
                       if (delta?.content) {
                         currentContent += delta.content;
                         finalAssistantContent += delta.content;
+                        if (buildModeRef.current === "Work") {
+                          const xmlMatch = finalAssistantContent.match(/<task_list>[\s\S]*?<\/task_list>/i);
+                          if (xmlMatch && xmlMatch[0] !== lastParsedTaskXml) {
+                            lastParsedTaskXml = xmlMatch[0];
+                            const parsedTasks = parseTaskListBlock(xmlMatch[0]);
+                            if (parsedTasks.length > 0) {
+                              setSessionTasks(actualSessionId, parsedTasks);
+                            }
+                          }
+                        }
                         setMessages((prev) => {
                           if (prev.length === 0) return prev;
                           const copy = [...prev];
@@ -713,25 +868,8 @@ export default function useAgentCompletion({
               return copy;
             });
 
+            currentToolCalls.forEach((tc) => applyUpdateTaskListTool(actualSessionId, tc));
             const toolExecRes = await executeBackendTools(actualSessionId, currentToolCalls);
-
-            // Advance active task list progress in real-time as tools complete
-            setActiveTasks((prevTasks) => {
-              if (!prevTasks || prevTasks.length === 0) return prevTasks;
-              const inProgIdx = prevTasks.findIndex((t) => t.status === "in_progress");
-              if (inProgIdx !== -1) {
-                const copy = [...prevTasks];
-                copy[inProgIdx] = { ...copy[inProgIdx], status: "completed" };
-                if (inProgIdx + 1 < copy.length) {
-                  copy[inProgIdx + 1] = { ...copy[inProgIdx + 1], status: "in_progress" };
-                }
-                if (copy.every((t) => t.status === "completed")) {
-                  setTimeout(() => setActiveTasks([]), 2000);
-                }
-                return copy;
-              }
-              return prevTasks;
-            });
 
             messagesPayload.push({
               role: "assistant",
@@ -856,8 +994,13 @@ export default function useAgentCompletion({
           }
         }
 
-        logAssistantResponse(actualSessionId, finalAssistantContent, accumulatedCreatedFiles).catch((err) =>
+        const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
+        logAssistantResponse(actualSessionId, cleanFinalToLog, accumulatedCreatedFiles).catch((err) =>
           console.error("Failed to log assistant response:", err)
+        );
+
+        setSessionTasks(actualSessionId, (prevTasks) =>
+          prevTasks.length > 0 ? prevTasks.map((t) => ({ ...t, status: "completed" as const })) : prevTasks
         );
 
         setMessages((prev) => {
@@ -1041,6 +1184,7 @@ export default function useAgentCompletion({
           let loopCount = 0;
           const maxLoop = 12;
           const accumulatedCreatedFiles: Record<string, string> = {};
+          let lastParsedTaskXml = "";
           const controller = new AbortController();
           abortControllerRef.current = controller;
 
@@ -1209,6 +1353,16 @@ export default function useAgentCompletion({
                         if (delta.content) {
                           currentContent += delta.content;
                           finalAssistantContent += delta.content;
+                          if (buildModeRef.current === "Work" && currentSessionId) {
+                            const xmlMatch = finalAssistantContent.match(/<task_list>[\s\S]*?<\/task_list>/i);
+                            if (xmlMatch && xmlMatch[0] !== lastParsedTaskXml) {
+                              lastParsedTaskXml = xmlMatch[0];
+                              const parsedTasks = parseTaskListBlock(xmlMatch[0]);
+                              if (parsedTasks.length > 0) {
+                                setSessionTasks(currentSessionId, parsedTasks);
+                              }
+                            }
+                          }
 
                           setMessages((prev) => {
                             if (prev.length === 0) return prev;
@@ -1240,32 +1394,9 @@ export default function useAgentCompletion({
                                 let cleanContent = finalAssistantContent
                                   .replace(/<plan(?:\s+title=["'][^"']+["'])?>/gi, "")
                                   .replace(/<\/plan>/gi, "");
-                                
+
                                 if (finalAssistantContent.includes("<task_list>")) {
-                                  const taskMatch = finalAssistantContent.match(/<task_list>([\s\S]*?)<\/task_list>/i);
-                                  if (taskMatch) {
-                                    const lines = taskMatch[1].split("\n");
-                                    const parsedTasks: any[] = [];
-                                    lines.forEach((line, tIdx) => {
-                                      const trimmed = line.trim();
-                                      if (trimmed.startsWith("- [ ]") || trimmed.startsWith("- [x]") || trimmed.startsWith("- [/]")) {
-                                        const isDone = trimmed.startsWith("- [x]");
-                                        const isInProg = trimmed.startsWith("- [/]");
-                                        const taskText = trimmed.replace(/^-\s*\[[ x/\]]\s*/i, "").trim();
-                                        if (taskText) {
-                                          parsedTasks.push({
-                                            id: `task-${tIdx}-${Date.now()}`,
-                                            text: taskText,
-                                            status: isDone ? "completed" : isInProg ? "in_progress" : tIdx === 0 ? "in_progress" : "pending",
-                                          });
-                                        }
-                                      }
-                                    });
-                                    if (parsedTasks.length > 0) {
-                                      setActiveTasks(parsedTasks);
-                                    }
-                                    cleanContent = cleanContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-                                  }
+                                  cleanContent = cleanContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
                                 }
 
                                 copy[idx].content = cleanContent;
@@ -1370,24 +1501,8 @@ export default function useAgentCompletion({
               });
 
               const actualSessionId = currentSessionId!;
+              currentToolCalls.forEach((tc) => applyUpdateTaskListTool(actualSessionId, tc));
               const toolExecRes = await executeBackendTools(actualSessionId, currentToolCalls);
-
-              setActiveTasks((prevTasks) => {
-                if (!prevTasks || prevTasks.length === 0) return prevTasks;
-                const inProgIdx = prevTasks.findIndex((t) => t.status === "in_progress");
-                if (inProgIdx !== -1) {
-                  const copy = [...prevTasks];
-                  copy[inProgIdx] = { ...copy[inProgIdx], status: "completed" };
-                  if (inProgIdx + 1 < copy.length) {
-                    copy[inProgIdx + 1] = { ...copy[inProgIdx + 1], status: "in_progress" };
-                  }
-                  if (copy.every((t) => t.status === "completed")) {
-                    setTimeout(() => setActiveTasks([]), 2000);
-                  }
-                  return copy;
-                }
-                return prevTasks;
-              });
 
               messagesPayload.push({
                 role: "assistant",
@@ -1513,9 +1628,16 @@ export default function useAgentCompletion({
             }
           }
 
-          logAssistantResponse(currentSessionId!, finalAssistantContent, accumulatedCreatedFiles).catch((err) =>
+          const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
+          logAssistantResponse(currentSessionId!, cleanFinalToLog, accumulatedCreatedFiles).catch((err) =>
             console.error("Failed to log assistant response:", err)
           );
+
+          if (currentSessionId) {
+            setSessionTasks(currentSessionId, (prevTasks) =>
+              prevTasks.length > 0 ? prevTasks.map((t) => ({ ...t, status: "completed" as const })) : prevTasks
+            );
+          }
 
           setMessages((prev) => {
             if (prev.length === 0) return prev;
@@ -1603,13 +1725,13 @@ export default function useAgentCompletion({
   const handleProceedPlan = async (planTitle: string, comments: string[], rawTasks?: any[]) => {
     setBuildMode("Work");
 
-    if (rawTasks && rawTasks.length > 0) {
+    if (rawTasks && rawTasks.length > 0 && currentSessionId) {
       const initialTasks = rawTasks.map((t, idx) => ({
         id: `task-${idx}-${Date.now()}`,
         text: typeof t === "string" ? t : t.text || t.title || `Task ${idx + 1}`,
         status: idx === 0 ? ("in_progress" as const) : ("pending" as const),
       }));
-      setActiveTasks(initialTasks);
+      setSessionTasks(currentSessionId, initialTasks);
     }
 
     let proceedMsg = `[PROCEED: ${planTitle}]`;

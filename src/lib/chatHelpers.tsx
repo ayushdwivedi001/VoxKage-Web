@@ -967,6 +967,7 @@ export const parseMessageContent = (content: string) => {
 
   if (finalContent) {
     finalContent = finalContent
+      .replace(/<task_list>[\s\S]*?<\/task_list>/gi, "")
       .replace(/^\s*---\s*$/gm, "")
       .replace(/(?<!-)\s*--(?!>|[a-zA-Z0-9])\s*(?!-)/g, " – ")
       .replace(/\n{3,}/g, "\n\n")
