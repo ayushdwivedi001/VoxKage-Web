@@ -62,6 +62,8 @@ interface ChatWorkspaceProps {
   setBuildMode?: (mode: "Work" | "Plan") => void;
   activeTasks?: any[];
   handleProceedPlan?: (title: string, comments: string[]) => void;
+  isSharedReadOnly?: boolean;
+  onSignUpFromShare?: () => void;
 }
 
 export default function ChatWorkspace({
@@ -111,6 +113,8 @@ export default function ChatWorkspace({
   setBuildMode,
   activeTasks = [],
   handleProceedPlan,
+  isSharedReadOnly = false,
+  onSignUpFromShare,
 }: ChatWorkspaceProps) {
   const [isLightMode, setIsLightMode] = React.useState(false);
 
@@ -161,7 +165,8 @@ export default function ChatWorkspace({
                       content={msg.content}
                       onImageClick={handlePreviewImage}
                       onDocumentClick={setZoomDocument}
-                      onEditSave={handleUserMessageEdit}
+                      onEditSave={isSharedReadOnly ? undefined : handleUserMessageEdit}
+                      readOnly={isSharedReadOnly}
                     />
                   </div>
                 ) : (
@@ -173,10 +178,11 @@ export default function ChatWorkspace({
                     messages={messages}
                     activeFileVersions={activeFileVersions}
                     setActiveFileVersions={setActiveFileVersions}
-                    onFeedback={handleAssistantFeedback}
-                    onRetry={handleAssistantRetry}
-                    onSendPrompt={handleSendMessage}
-                    onProceedPlan={handleProceedPlan}
+                    onFeedback={isSharedReadOnly ? undefined : handleAssistantFeedback}
+                    onRetry={isSharedReadOnly ? undefined : handleAssistantRetry}
+                    onSendPrompt={isSharedReadOnly ? undefined : handleSendMessage}
+                    onProceedPlan={isSharedReadOnly ? undefined : handleProceedPlan}
+                    readOnly={isSharedReadOnly}
                   />
                 )}
               </div>
@@ -324,48 +330,69 @@ export default function ChatWorkspace({
                 <ArrowDown className="w-4 h-4" />
               </button>
             )}
-            <div className="w-full flex justify-center pointer-events-auto">
-              <PromptInput
-                isSession={true}
-                onSubmit={handleSendMessage}
-                selectedModel={selectedModel}
-                setSelectedModel={setSelectedModel}
-                selectedVariant={selectedVariant}
-                setSelectedVariant={setSelectedVariant}
-                modelsList={modelsList}
-                onOpenMoreModels={() => setMoreModelsModalOpen(true)}
-                isStreaming={isStreaming}
-                onStop={handleStopGeneration}
-                comments={comments}
-                contextPercent={contextPercent}
-                onRemoveComment={(id) => setComments((prev) => prev.filter((c) => c.id !== id))}
-                onClickComment={(fileName, line) => {
-                  const matchingFile = sessionArtifacts.find((f) => f.name === fileName);
-                  if (matchingFile) {
-                    setActiveFile({
-                      name: fileName,
-                      code: matchingFile.versions[matchingFile.versions.length - 1].code,
-                    });
-                    setJumpToLine(line);
-                    setShowArtifactsPanel(false);
-                  }
-                }}
-                attachments={attachments}
-                uploadingStates={uploadingStates}
-                onUpload={handleUploadAttachment}
-                onRemoveAttachment={handleRemoveAttachment}
-                onPreviewImage={handlePreviewImage}
-                onPreviewDocument={setZoomDocument}
-                editingFile={editingFile}
-                onRemoveEditingFile={() => setEditingFile(null)}
-                buildMode={buildMode}
-                setBuildMode={setBuildMode}
-                tasks={activeTasks}
-              />
-            </div>
-            <span className="text-[11.5px] md:text-[12px] text-zinc-300 [.light_&]:text-[#6c6a64] font-sans tracking-wide select-none pointer-events-auto text-center px-2">
-              VoxKage can make mistakes. Please double check responses.
-            </span>
+            {isSharedReadOnly ? (
+              <div className="w-full max-w-2xl flex justify-center pointer-events-auto">
+                <button
+                  type="button"
+                  onClick={onSignUpFromShare}
+                  className={`w-full rounded-2xl border px-5 py-3.5 text-center text-[14px] font-sans transition-colors cursor-pointer shadow-none ${
+                    isLightMode
+                      ? "bg-[#EFE9DE] border-[#C3C2B7] text-[#141413] hover:bg-[#e6dfd1]"
+                      : "bg-[#EFE9DE] border-[#C3C2B7] text-[#141413] hover:bg-[#e6dfd1]"
+                  }`}
+                >
+                  Want access to modify the chat?{" "}
+                  <span className="font-semibold underline underline-offset-4">
+                    Sign-up to VoxKage
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="w-full flex justify-center pointer-events-auto">
+                  <PromptInput
+                    isSession={true}
+                    onSubmit={handleSendMessage}
+                    selectedModel={selectedModel}
+                    setSelectedModel={setSelectedModel}
+                    selectedVariant={selectedVariant}
+                    setSelectedVariant={setSelectedVariant}
+                    modelsList={modelsList}
+                    onOpenMoreModels={() => setMoreModelsModalOpen(true)}
+                    isStreaming={isStreaming}
+                    onStop={handleStopGeneration}
+                    comments={comments}
+                    contextPercent={contextPercent}
+                    onRemoveComment={(id) => setComments((prev) => prev.filter((c) => c.id !== id))}
+                    onClickComment={(fileName, line) => {
+                      const matchingFile = sessionArtifacts.find((f) => f.name === fileName);
+                      if (matchingFile) {
+                        setActiveFile({
+                          name: fileName,
+                          code: matchingFile.versions[matchingFile.versions.length - 1].code,
+                        });
+                        setJumpToLine(line);
+                        setShowArtifactsPanel(false);
+                      }
+                    }}
+                    attachments={attachments}
+                    uploadingStates={uploadingStates}
+                    onUpload={handleUploadAttachment}
+                    onRemoveAttachment={handleRemoveAttachment}
+                    onPreviewImage={handlePreviewImage}
+                    onPreviewDocument={setZoomDocument}
+                    editingFile={editingFile}
+                    onRemoveEditingFile={() => setEditingFile(null)}
+                    buildMode={buildMode}
+                    setBuildMode={setBuildMode}
+                    tasks={activeTasks}
+                  />
+                </div>
+                <span className="text-[11.5px] md:text-[12px] text-zinc-300 [.light_&]:text-[#6c6a64] font-sans tracking-wide select-none pointer-events-auto text-center px-2">
+                  VoxKage can make mistakes. Please double check responses.
+                </span>
+              </>
+            )}
           </div>
         </div>
       )}

@@ -13,6 +13,7 @@ import ChatHeader from "@/components/ChatHeader";
 import ChatWorkspace from "@/components/ChatWorkspace";
 import OverlayManager from "@/components/OverlayManager";
 import DesignDottedCanvas from "@/components/DesignDottedCanvas";
+import ChatPrintView from "@/components/ChatPrintView";
 
 // Extracted Hooks
 import useChatSessions from "@/hooks/useChatSessions";
@@ -24,7 +25,7 @@ import { useParams } from "next/navigation";
 
 // Lib/Helpers
 import { Attachment } from "@/components/MessageAttachmentsRow";
-import { computeSessionFiles } from "@/lib/chatHelpers";
+import { computeSessionFiles, Message } from "@/lib/chatHelpers";
 import { getGreeting, extractNameFromEmail, getRelativeTime } from "@/lib/greetings";
 import { mapModelsList } from "@/lib/modelsHelper";
 import {
@@ -37,12 +38,24 @@ import {
   deleteSession,
   fetchBootPayload,
   getToken,
+  createSessionShareLink,
+  fetchSharedSession,
+  cloneSharedSession,
 } from "@/lib/api";
 
 export default function Home() {
   const params = useParams();
   const urlSessionId = params?.sessionId as string | undefined;
   const [accessDeniedError, setAccessDeniedError] = useState(false);
+  const [shareToken, setShareToken] = useState<string | null>(null);
+  const [shareInitialized, setShareInitialized] = useState(false);
+  const [showLoginForShare, setShowLoginForShare] = useState(false);
+  const [sharedSessionTitle, setSharedSessionTitle] = useState("Shared Chat");
+  const [sharedMessages, setSharedMessages] = useState<Message[]>([]);
+  const [sharedContextPercent, setSharedContextPercent] = useState(0);
+  const [isSharedLoading, setIsSharedLoading] = useState(false);
+  const [sharedLoadError, setSharedLoadError] = useState<string | null>(null);
+  const cloningShareRef = useRef<string | null>(null);
 
   const [showConnectModal, setShowConnectModal] = useState(false);
   const [connectingServer, setConnectingServer] = useState<{ id: string; name: string } | null>(null);
@@ -321,11 +334,114 @@ export default function Home() {
     }
   }, []);
 
-  // Load session from URL or user-specific last active cache on login
+  // Extract ?share=<token> once on client mount
   useEffect(() => {
-    if (!auth.isLoggedIn) return;
+    if (typeof window !== "undefined") {
+      const searchParams = new URLSearchParams(window.location.search);
+      const token = searchParams.get("share");
+      setShareToken(token);
+      setShareInitialized(true);
+    }
+  }, []);
+
+  // Load unauthenticated read-only shared session
+  useEffect(() => {
+    if (!shareInitialized || auth.isAuthChecking || auth.isLoggedIn) return;
+    if (!urlSessionId || !shareToken) return;
+
+    let cancelled = false;
+    setIsSharedLoading(true);
+    setSharedLoadError(null);
+    setIsChatActive(true);
+
+    fetchSharedSession(urlSessionId, shareToken)
+      .then((data) => {
+        if (cancelled) return;
+        setSharedSessionTitle(data.session?.name || "Shared Chat");
+        const mapped: Message[] = (data.messages || []).map((m: any) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          status: "completed" as const,
+          thinkingSteps: [],
+        }));
+        setSharedMessages(mapped);
+        setSharedContextPercent(data.contextPercent || 0);
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        console.error("Failed to load shared session:", err);
+        setSharedLoadError(err?.message || "This share link is invalid or no longer available.");
+      })
+      .finally(() => {
+        if (!cancelled) setIsSharedLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [shareInitialized, auth.isAuthChecking, auth.isLoggedIn, urlSessionId, shareToken]);
+
+  // Load session from URL, clone incoming share link, or load user-specific last active cache on login
+  useEffect(() => {
+    if (!auth.isLoggedIn || !shareInitialized) return;
     const email = auth.loginEmail.trim().toLowerCase();
     const lastSessionKey = `voxkage_${email}_last_active_session`;
+
+    // Check active URL share token or pending share stored prior to sign-up/OAuth
+    let activeShareSessionId = urlSessionId && shareToken ? urlSessionId : null;
+    let activeShareToken = urlSessionId && shareToken ? shareToken : null;
+
+    if (!activeShareSessionId && typeof window !== "undefined") {
+      try {
+        const pendingRaw = sessionStorage.getItem("voxkage_pending_share");
+        if (pendingRaw) {
+          const parsed = JSON.parse(pendingRaw);
+          if (parsed?.sessionId && parsed?.shareToken) {
+            activeShareSessionId = parsed.sessionId;
+            activeShareToken = parsed.shareToken;
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (activeShareSessionId && activeShareToken) {
+      const shareKey = `${activeShareSessionId}:${activeShareToken}`;
+      if (cloningShareRef.current === shareKey) return;
+      cloningShareRef.current = shareKey;
+
+      const handleIncomingShare = async () => {
+        try {
+          if (typeof window !== "undefined") {
+            sessionStorage.removeItem("voxkage_pending_share");
+          }
+          setAccessDeniedError(false);
+          const cloneRes = await cloneSharedSession(activeShareSessionId!, activeShareToken!);
+          const targetSessionId = cloneRes.session_id;
+          try {
+            const refreshedSessions = await fetchSessions();
+            chatSessions.setSessionsList(refreshedSessions);
+          } catch (e) {}
+
+          setShareToken(null);
+          setShowLoginForShare(false);
+          if (typeof window !== "undefined") {
+            window.history.replaceState(null, "", `/${targetSessionId}`);
+            localStorage.setItem(lastSessionKey, targetSessionId);
+          }
+          setIsChatActive(true);
+          await chatSessions.loadSessionHistory(targetSessionId, scrollToBottom);
+        } catch (err: any) {
+          console.error("Failed to open shared chat:", err);
+          setShareToken(null);
+          setAccessDeniedError(true);
+        } finally {
+          cloningShareRef.current = null;
+        }
+      };
+      handleIncomingShare();
+      return;
+    }
 
     import("@/lib/api").then(({ fetchSessionMessages }) => {
       if (urlSessionId) {
@@ -354,11 +470,11 @@ export default function Home() {
         }
       }
     });
-  }, [auth.isLoggedIn, urlSessionId]);
+  }, [auth.isLoggedIn, shareInitialized, urlSessionId, shareToken]);
 
   // Synchronize dynamic active session ID to the URL pathname
   useEffect(() => {
-    if (auth.isLoggedIn) {
+    if (auth.isLoggedIn && shareInitialized && !shareToken) {
       const email = auth.loginEmail.trim().toLowerCase();
       if (chatSessions.currentSessionId) {
         window.history.pushState(null, "", `/${chatSessions.currentSessionId}`);
@@ -368,7 +484,7 @@ export default function Home() {
         localStorage.removeItem(`voxkage_${email}_last_active_session`);
       }
     }
-  }, [chatSessions.currentSessionId, auth.isLoggedIn]);
+  }, [chatSessions.currentSessionId, auth.isLoggedIn, shareInitialized, shareToken]);
 
   // Handle browser back/forward buttons (popstate)
   useEffect(() => {
@@ -521,15 +637,17 @@ export default function Home() {
     setZoomImage(url);
   };
 
-  // Prevent flash of login screen while checking auth
-  if (auth.isAuthChecking) {
+  // Prevent flash of login screen while checking auth or resolving URL query params
+  if (auth.isAuthChecking || !shareInitialized) {
     return (
       <div className="relative flex min-h-screen w-full items-center justify-center bg-[#05050a] [.light_&]:bg-[#DBDAD4]">
       </div>
     );
   }
 
-  if (!auth.isLoggedIn) {
+  const isSharedReadOnly = !auth.isLoggedIn && Boolean(urlSessionId && shareToken && !showLoginForShare);
+
+  if (!auth.isLoggedIn && !isSharedReadOnly) {
     return (
       <LoginView
         loginEmail={auth.loginEmail}
@@ -552,13 +670,57 @@ export default function Home() {
     );
   }
 
+  const effectiveMessages = isSharedReadOnly ? sharedMessages : chatSessions.messages;
+  const effectiveChatTitle = isSharedReadOnly ? sharedSessionTitle : chatSessions.chatTitle;
+  const effectiveSessionId = isSharedReadOnly ? (urlSessionId || null) : chatSessions.currentSessionId;
+  const effectiveContextPercent = isSharedReadOnly ? sharedContextPercent : chatSessions.contextPercent;
+
+  const handleDownloadPdf = () => {
+    if (typeof window === "undefined") return;
+    const rawTitle = effectiveChatTitle || "VoxKage Conversation";
+    const safeTitle = rawTitle !== "Greeting" && rawTitle.trim() ? rawTitle.trim() : "VoxKage Conversation";
+    const prevTitle = document.title;
+    document.title = safeTitle;
+    const restoreTitle = () => {
+      document.title = prevTitle;
+      window.removeEventListener("afterprint", restoreTitle);
+    };
+    window.addEventListener("afterprint", restoreTitle);
+    window.print();
+  };
+
+  const handleShareLink = async (): Promise<string | null> => {
+    if (typeof window === "undefined") return null;
+    if (isSharedReadOnly) return window.location.href;
+    if (!chatSessions.currentSessionId) return null;
+    const res = await createSessionShareLink(chatSessions.currentSessionId);
+    if (res?.share_token) {
+      return `${window.location.origin}/${chatSessions.currentSessionId}?share=${encodeURIComponent(res.share_token)}`;
+    }
+    return null;
+  };
+
+  const handleSignUpFromShare = () => {
+    if (typeof window !== "undefined" && urlSessionId && shareToken) {
+      try {
+        sessionStorage.setItem(
+          "voxkage_pending_share",
+          JSON.stringify({ sessionId: urlSessionId, shareToken })
+        );
+      } catch (e) {}
+    }
+    setShowLoginForShare(true);
+  };
+
   // Merge Word artifacts (real doc_state from MCP tool calls) into session artifacts
-  const codeSessionFiles = computeSessionFiles(chatSessions.messages);
-  const wordFiles = Array.from((agentCompletion.wordArtifacts || new Map()).entries()).map(([name, content]) => ({
-    name,
-    type: "Microsoft Word · DOCX",
-    versions: [{ version: 1, code: content }],
-  }));
+  const codeSessionFiles = computeSessionFiles(effectiveMessages);
+  const wordFiles = isSharedReadOnly
+    ? []
+    : Array.from((agentCompletion.wordArtifacts || new Map()).entries()).map(([name, content]) => ({
+        name,
+        type: "Microsoft Word · DOCX",
+        versions: [{ version: 1, code: content }],
+      }));
   // Word files take priority over stub .docx entries from computeSessionFiles
   const wordFileNames = new Set(wordFiles.map((f) => f.name));
   const sessionArtifacts = [
@@ -584,7 +746,8 @@ export default function Home() {
   }
 
   return (
-    <div className="relative flex min-h-screen w-full overflow-hidden bg-[#05050a] [.light_&]:bg-[#DBDAD4]">
+    <>
+      <div id="voxkage-app-shell" className="relative flex min-h-screen w-full overflow-hidden bg-[#05050a] [.light_&]:bg-[#DBDAD4]">
       <svg style={{ position: "absolute", width: 0, height: 0, overflow: "hidden" }} aria-hidden="true">
         <defs>
           <clipPath id="vc-body-clip">
@@ -612,55 +775,57 @@ export default function Home() {
         </defs>
       </svg>
 
-      <Sidebar
-        isExpanded={sidebarExpanded}
-        setIsExpanded={setSidebarExpanded}
-        currentSessionId={chatSessions.currentSessionId}
-        onSelectSession={handleSelectSession}
-        sessionsList={chatSessions.sessionsList}
-        onCreateNewChat={handleCreateNewChat}
-        onLogout={auth.handleLogout}
-        onToggleStar={chatSessions.handleToggleStar}
-        onRenameSession={(id, currentName) => {
-          setRenameSessionId(id);
-          setRenameValue(currentName);
-        }}
-        onDeleteSession={chatSessions.handleDeleteSession}
-        onOpenSettings={() => {
-          const savedProxy = localStorage.getItem("voxkage_custom_proxy_url");
-          if (savedProxy) {
-            setCustomProxyUrl(savedProxy);
-          }
-          setShowSettingsModal(true);
-        }}
-        onOpenProfile={() => {
-          setUserName(localStorage.getItem("voxkage_user_name") || "");
-          setShowProfileModal(true);
-        }}
-        connectionStatus={chatSessions.connectionStatus}
-        onOpenSearch={() => {
-          setShowSearchModal(true);
-          setSearchSelectedIndex(0);
-          setSearchQuery("");
-        }}
-        onOpenConnect={() => setShowConnectModal(true)}
-        isChatActive={isChatActive}
-        userName={userName}
-        userAvatarUrl={userAvatarUrl}
-      />
+      {!isSharedReadOnly && (
+        <Sidebar
+          isExpanded={sidebarExpanded}
+          setIsExpanded={setSidebarExpanded}
+          currentSessionId={chatSessions.currentSessionId}
+          onSelectSession={handleSelectSession}
+          sessionsList={chatSessions.sessionsList}
+          onCreateNewChat={handleCreateNewChat}
+          onLogout={auth.handleLogout}
+          onToggleStar={chatSessions.handleToggleStar}
+          onRenameSession={(id, currentName) => {
+            setRenameSessionId(id);
+            setRenameValue(currentName);
+          }}
+          onDeleteSession={chatSessions.handleDeleteSession}
+          onOpenSettings={() => {
+            const savedProxy = localStorage.getItem("voxkage_custom_proxy_url");
+            if (savedProxy) {
+              setCustomProxyUrl(savedProxy);
+            }
+            setShowSettingsModal(true);
+          }}
+          onOpenProfile={() => {
+            setUserName(localStorage.getItem("voxkage_user_name") || "");
+            setShowProfileModal(true);
+          }}
+          connectionStatus={chatSessions.connectionStatus}
+          onOpenSearch={() => {
+            setShowSearchModal(true);
+            setSearchSelectedIndex(0);
+            setSearchQuery("");
+          }}
+          onOpenConnect={() => setShowConnectModal(true)}
+          isChatActive={isChatActive}
+          userName={userName}
+          userAvatarUrl={userAvatarUrl}
+        />
+      )}
 
       {/* === BACKGROUND LAYERS === */}
-      <DesignDottedCanvas active={true} isChatActive={isChatActive} />
+      <DesignDottedCanvas active={true} isChatActive={isSharedReadOnly ? true : isChatActive} />
 
       <main className="relative flex flex-col flex-grow items-center justify-between w-full h-full max-w-full overflow-hidden bg-transparent transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] z-10">
         <ChatHeader
-          isChatActive={isChatActive}
+          isChatActive={isSharedReadOnly ? !sharedLoadError : isChatActive}
           isExpanded={isExpanded}
           activeFile={activeFile}
           showArtifactsPanel={showArtifactsPanel}
           rightPanelWidth={rightPanelWidth}
-          chatTitle={chatSessions.chatTitle}
-          currentSessionId={chatSessions.currentSessionId}
+          chatTitle={effectiveChatTitle}
+          currentSessionId={effectiveSessionId}
           sessionsList={chatSessions.sessionsList}
           handleToggleStar={chatSessions.handleToggleStar}
           setRenameSessionId={setRenameSessionId}
@@ -668,44 +833,51 @@ export default function Home() {
           setShowArtifactsPanel={setShowArtifactsPanel}
           sessionArtifacts={sessionArtifacts}
           handleDeleteSession={chatSessions.handleDeleteSession}
-          onToggleSidebar={() => setSidebarExpanded((prev) => !prev)}
+          onToggleSidebar={isSharedReadOnly ? undefined : () => setSidebarExpanded((prev) => !prev)}
+          onDownloadPdf={handleDownloadPdf}
+          onShareLink={handleShareLink}
+          isSharedReadOnly={isSharedReadOnly}
         />
 
         <div className="relative flex flex-grow w-full h-full overflow-hidden">
-          {accessDeniedError ? (
-            <div className="flex flex-col flex-grow items-center justify-center bg-[#05050a] text-center p-8 z-10 select-none w-full h-full animate-fadeIn">
-              <div className="max-w-md w-full bg-[#0d0d12]/95 border border-zinc-800/80 rounded-2xl p-8 shadow-[0_0_50px_rgba(0,0,0,0.8)] backdrop-blur-md flex flex-col gap-5">
-                <div className="w-12 h-12 rounded-full bg-red-950/20 border border-red-900/40 flex items-center justify-center mx-auto text-red-500">
+          {accessDeniedError || sharedLoadError ? (
+            <div className="flex flex-col flex-grow items-center justify-center bg-[#05050a] [.light_&]:bg-[#DBDAD4] text-center p-8 z-10 select-none w-full h-full animate-fadeIn">
+              <div className="max-w-md w-full bg-[#0d0d12]/95 [.light_&]:bg-[#EFE9DE] border border-zinc-800/80 [.light_&]:border-[#C3C2B7] rounded-2xl p-8 flex flex-col gap-5">
+                <div className="w-12 h-12 rounded-full bg-red-950/20 [.light_&]:bg-[#e6dfd8] border border-red-900/40 [.light_&]:border-[#C3C2B7] flex items-center justify-center mx-auto text-red-500 [.light_&]:text-[#141413]">
                   <Info className="w-6 h-6" />
                 </div>
-                <h3 className="text-zinc-100 text-lg font-bold tracking-tight">Access Denied</h3>
-                <p className="text-zinc-400 text-[13px] leading-relaxed">
-                  This conversation session does not exist or you do not have permission to view it.
+                <h3 className="text-zinc-100 [.light_&]:text-[#141413] text-lg font-bold tracking-tight">
+                  {sharedLoadError ? "Share Link Unavailable" : "Access Denied"}
+                </h3>
+                <p className="text-zinc-400 [.light_&]:text-[#3d3d3a] text-[13px] leading-relaxed">
+                  {sharedLoadError || "This conversation session does not exist or you do not have permission to view it."}
                 </p>
                 <button
                   type="button"
                   onClick={() => {
                     setAccessDeniedError(false);
+                    setSharedLoadError(null);
+                    setShareToken(null);
                     window.history.pushState(null, "", "/");
                     chatSessions.setCurrentSessionId(null);
                     chatSessions.setMessages([]);
                     setIsChatActive(false);
                     chatSessions.setChatTitle("Greeting");
                   }}
-                  className="w-full h-11 bg-blue-600 hover:bg-blue-500 text-white font-medium text-[13px] rounded-xl flex items-center justify-center transition-colors cursor-pointer shadow-[0_0_12px_rgba(37,99,235,0.15)]"
+                  className="w-full h-11 bg-[#252523] hover:bg-[#3d3d3a] text-white font-medium text-[13px] rounded-xl flex items-center justify-center transition-colors cursor-pointer"
                 >
-                  Return to Home
+                  {sharedLoadError ? "Go to VoxKage" : "Return to Home"}
                 </button>
               </div>
             </div>
           ) : (
             <ChatWorkspace
-              sessionId={chatSessions.currentSessionId}
-              isChatActive={isChatActive}
+              sessionId={effectiveSessionId}
+              isChatActive={isSharedReadOnly ? true : isChatActive}
               chatContainerRef={chatContainerRef}
               handleScroll={handleScroll}
-              isSessionLoading={chatSessions.isSessionLoading}
-              messages={chatSessions.messages}
+              isSessionLoading={isSharedReadOnly ? isSharedLoading : chatSessions.isSessionLoading}
+              messages={effectiveMessages}
               handlePreviewImage={handlePreviewImage}
               setZoomDocument={setZoomDocument}
               handleUserMessageEdit={agentCompletion.handleUserMessageEdit}
@@ -723,13 +895,13 @@ export default function Home() {
               setSelectedVariant={setSelectedVariant}
               modelsList={modelsList}
               setMoreModelsModalOpen={setMoreModelsModalOpen}
-              isStreaming={chatSessions.messages.length > 0 &&
+              isStreaming={!isSharedReadOnly && chatSessions.messages.length > 0 &&
                 (chatSessions.messages[chatSessions.messages.length - 1].status === "thinking" ||
                  chatSessions.messages[chatSessions.messages.length - 1].status === "streaming")}
               handleStopGeneration={agentCompletion.handleStopGeneration}
               comments={comments}
               setComments={setComments}
-              contextPercent={chatSessions.contextPercent}
+              contextPercent={effectiveContextPercent}
               sessionArtifacts={sessionArtifacts}
               attachments={attachmentsManager.attachments}
               uploadingStates={attachmentsManager.uploadingStates}
@@ -743,11 +915,13 @@ export default function Home() {
               handleSendMessage={agentCompletion.handleSendMessage}
               setShowArtifactsPanel={setShowArtifactsPanel}
               setJumpToLine={setJumpToLine}
-              onToggleSidebar={() => setSidebarExpanded((prev) => !prev)}
+              onToggleSidebar={isSharedReadOnly ? undefined : () => setSidebarExpanded((prev) => !prev)}
               buildMode={agentCompletion.buildMode}
               setBuildMode={agentCompletion.setBuildMode}
-              activeTasks={agentCompletion.activeTasks}
+              activeTasks={isSharedReadOnly ? [] : agentCompletion.activeTasks}
               handleProceedPlan={agentCompletion.handleProceedPlan}
+              isSharedReadOnly={isSharedReadOnly}
+              onSignUpFromShare={handleSignUpFromShare}
             />
           )}
 
@@ -776,6 +950,7 @@ export default function Home() {
             activeFileVersions={activeFileVersions}
             setActiveFileVersions={setActiveFileVersions}
             setEditingFile={setEditingFile}
+            readOnly={isSharedReadOnly}
           />
         </div>
       </main>
@@ -841,6 +1016,14 @@ export default function Home() {
           background: rgba(255, 255, 255, 0.16);
         }
       `}</style>
-    </div>
+      </div>
+
+      <ChatPrintView
+        chatTitle={effectiveChatTitle}
+        sessionUrl={typeof window !== "undefined" ? window.location.href : ""}
+        messages={effectiveMessages}
+        wordArtifacts={isSharedReadOnly ? undefined : agentCompletion.wordArtifacts}
+      />
+    </>
   );
 }

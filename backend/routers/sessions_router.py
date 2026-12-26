@@ -3,15 +3,17 @@ import time
 import uuid
 import shutil
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
+from jose import jwt, JWTError
 
-from auth import get_current_user
+from auth import get_current_user, SECRET_KEY, ALGORITHM
 from database import (
     list_sessions, create_session, get_session, get_session_messages,
     delete_session, update_session_name, toggle_session_star, log_message,
-    edit_message_and_truncate, log_message_feedback_db
+    edit_message_and_truncate, log_message_feedback_db,
+    clone_session_for_user, get_user_settings_profile, save_user_settings_profile
 )
 from config import calculate_context_percent, manager
 from models_schemas import (
@@ -30,6 +32,97 @@ def get_sessions(user: str = Depends(get_current_user)):
 @router.post("/sessions")
 def post_session(name: str = "New Chat", user: str = Depends(get_current_user)):
     return create_session(user, name)
+
+
+def _verify_share_token(session_id: str, share_token: str) -> dict:
+    """Validate an HS256 chat share token and enforce session_id binding."""
+    if not share_token or not share_token.strip():
+        raise HTTPException(status_code=403, detail="Missing share token.")
+    try:
+        payload = jwt.decode(share_token.strip(), SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        raise HTTPException(status_code=403, detail="Invalid or expired share link.")
+
+    if payload.get("purpose") != "chat_share" or payload.get("session_id") != session_id or not payload.get("owner"):
+        raise HTTPException(status_code=403, detail="Invalid share link for this conversation.")
+    return payload
+
+
+@router.post("/sessions/{session_id}/share")
+def create_session_share(session_id: str, user: str = Depends(get_current_user)):
+    """Mint a signed share token for a session owned by the authenticated user."""
+    get_session(session_id, user)
+    expire = datetime.now(timezone.utc) + timedelta(days=90)
+    token = jwt.encode(
+        {
+            "purpose": "chat_share",
+            "session_id": session_id,
+            "owner": user,
+            "exp": expire,
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    return {
+        "share_token": token,
+        "share_path": f"/{session_id}?share={token}",
+    }
+
+
+@router.get("/sessions/shared/{session_id}")
+def get_shared_session(session_id: str, share_token: str = Query(..., min_length=1)):
+    """Return a sanitized read-only view of a shared session validated by signed token."""
+    payload = _verify_share_token(session_id, share_token)
+    owner = payload["owner"]
+    session = get_session(session_id, owner)
+    messages = get_session_messages(session_id)
+    percent = calculate_context_percent(messages)
+    sanitized_session = {
+        "id": session.get("id"),
+        "name": session.get("name") or "Shared Chat",
+        "created_at": session.get("created_at"),
+    }
+    return {
+        "session": sanitized_session,
+        "messages": messages,
+        "context_percent": percent,
+        "shared": True,
+    }
+
+
+@router.post("/sessions/shared/clone")
+def clone_shared_session(body: dict, user: str = Depends(get_current_user)):
+    """Clone a shared session into the authenticated recipient's own sessions."""
+    session_id = (body.get("session_id") or "").strip()
+    share_token = (body.get("share_token") or "").strip()
+    if not session_id or not share_token:
+        raise HTTPException(status_code=400, detail="session_id and share_token are required.")
+
+    payload = _verify_share_token(session_id, share_token)
+    owner = payload["owner"]
+
+    # Verify source session still exists under owner
+    get_session(session_id, owner)
+
+    if user == owner:
+        return {"session_id": session_id, "already_owned": True}
+
+    profile = get_user_settings_profile(user) or {}
+    cloned_shares = profile.get("cloned_shares") or {}
+    existing_cloned_id = cloned_shares.get(session_id)
+    if existing_cloned_id:
+        try:
+            get_session(existing_cloned_id, user)
+            return {"session_id": existing_cloned_id, "already_cloned": True}
+        except HTTPException:
+            pass
+
+    new_session = clone_session_for_user(session_id, owner, user)
+    cloned_shares[session_id] = new_session["id"]
+    profile["cloned_shares"] = cloned_shares
+    save_user_settings_profile(user, profile)
+
+    return {"session_id": new_session["id"], "already_cloned": False}
 
 
 @router.get("/sessions/{session_id}")

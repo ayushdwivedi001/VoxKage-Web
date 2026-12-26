@@ -130,6 +130,7 @@ interface FileInspectorPanelProps {
   onBack?: () => void;
   onNavigateFile?: (fileName: string) => void;
   onEditClick?: (fileName: string) => void;
+  readOnly?: boolean;
 }
 
 export default function FileInspectorPanel({
@@ -146,6 +147,7 @@ export default function FileInspectorPanel({
   onBack,
   onNavigateFile,
   onEditClick,
+  readOnly = false,
 }: FileInspectorPanelProps) {
   const [copied, setCopied] = useState(false);
   const [activeCommentLine, setActiveCommentLine] = useState<number | null>(null);
@@ -693,15 +695,17 @@ export default function FileInspectorPanel({
           )}
 
           {/* Dark theme Edit button */}
-          <button
-            type="button"
-            onClick={() => onEditClick?.(fileName)}
-            className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 bg-[#141416] [.light_&]:bg-[#e6dfd8] border border-zinc-800 [.light_&]:border-[#d9d2c9] hover:border-zinc-700 text-zinc-350 [.light_&]:text-[#141413] hover:text-zinc-100 text-[12px] font-medium rounded-lg cursor-pointer transition-all duration-200 flex-shrink-0"
-            title="Attach file context to prompt box for inline editing"
-          >
-            <Sliders className="w-3.5 h-3.5 text-zinc-450 [.light_&]:text-[#3d3d3a]" />
-            <span className="hidden sm:inline">Edit</span>
-          </button>
+          {!readOnly && onEditClick && (
+            <button
+              type="button"
+              onClick={() => onEditClick(fileName)}
+              className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 bg-[#141416] [.light_&]:bg-[#e6dfd8] border border-zinc-800 [.light_&]:border-[#d9d2c9] hover:border-zinc-700 text-zinc-350 [.light_&]:text-[#141413] hover:text-zinc-100 text-[12px] font-medium rounded-lg cursor-pointer transition-all duration-200 flex-shrink-0"
+              title="Attach file context to prompt box for inline editing"
+            >
+              <Sliders className="w-3.5 h-3.5 text-zinc-450 [.light_&]:text-[#3d3d3a]" />
+              <span className="hidden sm:inline">Edit</span>
+            </button>
+          )}
         </div>
 
         {/* Right Side: Header Controls */}
@@ -796,17 +800,19 @@ export default function FileInspectorPanel({
                   >
                     <div className="flex items-start min-w-0 w-full hover:bg-white/5 [.light_&]:hover:bg-black/5 transition-colors group relative py-0.5">
                       {/* Hover comment trigger button */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveCommentLine(activeCommentLine === lineNum ? null : lineNum);
-                          setCommentInputText("");
-                        }}
-                        className="absolute left-[-2px] top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-[#1b2a47] [.light_&]:bg-[#e6dfd8] border border-blue-500/50 [.light_&]:border-[#cc785c] flex items-center justify-center text-blue-400 [.light_&]:text-[#cc785c] opacity-0 group-hover:opacity-100 transition-all duration-200 cursor-pointer z-10 hover:scale-105"
-                        title={`Add suggestion to line ${lineNum}`}
-                      >
-                        <MessageSquare className="w-3.5 h-3.5" />
-                      </button>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveCommentLine(activeCommentLine === lineNum ? null : lineNum);
+                            setCommentInputText("");
+                          }}
+                          className="absolute left-[-2px] top-1/2 -translate-y-1/2 w-5 h-5 rounded-full bg-[#1b2a47] [.light_&]:bg-[#e6dfd8] border border-blue-500/50 [.light_&]:border-[#cc785c] flex items-center justify-center text-blue-400 [.light_&]:text-[#cc785c] opacity-0 group-hover:opacity-100 transition-all duration-200 cursor-pointer z-10 hover:scale-105"
+                          title={`Add suggestion to line ${lineNum}`}
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                        </button>
+                      )}
 
                       {/* Line Numbers Column */}
                       <div className="text-zinc-650 [.light_&]:text-[#8e8b82] text-right select-none w-9 pr-3 border-r border-zinc-800/60 [.light_&]:border-[#e6dfd8] mr-3 flex-shrink-0 font-light select-none">
@@ -861,14 +867,16 @@ export default function FileInspectorPanel({
                         <span className="text-[12px] text-zinc-400 font-sans leading-relaxed">
                           {c.text}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteComment(c.id)}
-                          className="text-zinc-650 hover:text-red-400 transition-colors opacity-0 group-hover/item:opacity-100 cursor-pointer"
-                          aria-label="Delete comment"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
+                        {!readOnly && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteComment(c.id)}
+                            className="text-zinc-650 hover:text-red-400 transition-colors opacity-0 group-hover/item:opacity-100 cursor-pointer"
+                            aria-label="Delete comment"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>

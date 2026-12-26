@@ -405,6 +405,57 @@ body {
   background-color: rgba(255, 255, 255, 0.08) !important;
 }
 
+@media print {
+  @page {
+    margin: 14mm 16mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #141413 !important;
+    height: auto !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  #voxkage-app-shell {
+    display: none !important;
+  }
+
+  #voxkage-print-view {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #141413 !important;
+  }
+
+  #voxkage-print-view .print-card {
+    break-inside: avoid;
+  }
+
+  #voxkage-print-view pre,
+  #voxkage-print-view code {
+    white-space: pre-wrap !important;
+    word-break: break-word !important;
+    overflow: visible !important;
+  }
+
+  #voxkage-print-view .vk-table-container {
+    overflow: visible !important;
+    background: #ffffff !important;
+    border-color: #d4d2cb !important;
+  }
+
+  #voxkage-print-view table {
+    min-width: 0 !important;
+    width: 100% !important;
+    font-size: 12px !important;
+  }
+}
+
 
 
 

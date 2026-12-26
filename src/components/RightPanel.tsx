@@ -21,6 +21,7 @@ interface RightPanelProps {
   activeFileVersions: Record<string, number>;
   setActiveFileVersions: React.Dispatch<React.SetStateAction<Record<string, number>>>;
   setEditingFile: (file: string | null) => void;
+  readOnly?: boolean;
 }
 
 export default function RightPanel({
@@ -39,6 +40,7 @@ export default function RightPanel({
   activeFileVersions,
   setActiveFileVersions,
   setEditingFile,
+  readOnly = false,
 }: RightPanelProps) {
   const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
 
@@ -90,13 +92,14 @@ export default function RightPanel({
               });
             }
           }}
-          onEditClick={(name) => {
+          onEditClick={readOnly ? undefined : (name) => {
             setEditingFile(name);
             if (typeof window !== "undefined" && window.innerWidth < 768) {
               setActiveFile(null);
               setShowArtifactsPanel(false);
             }
           }}
+          readOnly={readOnly}
         />
       </div>
     );

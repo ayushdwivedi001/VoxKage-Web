@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { ChevronDown, FileText, Star, Edit3, Trash2, Download, AlertTriangle, PanelLeft } from "lucide-react";
+import { ChevronDown, FileText, Star, Edit3, Trash2, Download, AlertTriangle, PanelLeft, MoreVertical, Link2, Check } from "lucide-react";
 import { getToken, BACKEND_URL } from "@/lib/api";
 
 interface ChatHeaderProps {
@@ -20,6 +20,9 @@ interface ChatHeaderProps {
   sessionArtifacts: any[];
   handleDeleteSession: (id: string) => void;
   onToggleSidebar?: () => void;
+  onDownloadPdf?: () => void;
+  onShareLink?: () => Promise<string | null>;
+  isSharedReadOnly?: boolean;
 }
 
 export default function ChatHeader({
@@ -38,8 +41,13 @@ export default function ChatHeader({
   sessionArtifacts,
   handleDeleteSession,
   onToggleSidebar,
+  onDownloadPdf,
+  onShareLink,
+  isSharedReadOnly = false,
 }: ChatHeaderProps) {
   const [showHeaderDropdown, setShowHeaderDropdown] = useState(false);
+  const [showActionsMenu, setShowActionsMenu] = useState(false);
+  const [shareCopyState, setShareCopyState] = useState<"idle" | "loading" | "copied" | "error">("idle");
   const [showExportConfirm, setShowExportConfirm] = useState(false);
   const [isLightMode, setIsLightMode] = useState(false);
 
@@ -111,7 +119,7 @@ export default function ChatHeader({
     >
       <div className="flex items-center gap-2">
         {/* Mobile Sidebar Toggle Button */}
-        {onToggleSidebar && (
+        {!isSharedReadOnly && onToggleSidebar && (
           <button
             type="button"
             onClick={onToggleSidebar}
@@ -128,18 +136,26 @@ export default function ChatHeader({
 
         {/* Desktop Chat Title (Hidden on Mobile) */}
         <div className="relative hidden md:block">
-          <button
-            type="button"
-            onClick={() => setShowHeaderDropdown((prev) => !prev)}
-            className={`flex items-center gap-1.5 py-1.5 px-3 rounded-xl transition-all duration-200 text-[14.5px] font-medium cursor-pointer ${
-              isLightMode
-                ? "text-[#141413] hover:bg-black/5"
-                : "hover:bg-white/5 text-zinc-300 hover:text-zinc-100"
-            }`}
-          >
-            <span className="truncate max-w-[200px]">{chatTitle}</span>
-            <ChevronDown className="w-4 h-4 opacity-75 flex-shrink-0" />
-          </button>
+          {isSharedReadOnly ? (
+            <div className={`flex items-center py-1.5 px-3 text-[14.5px] font-medium ${
+              isLightMode ? "text-[#141413]" : "text-zinc-300"
+            }`}>
+              <span className="truncate max-w-[240px]">{chatTitle}</span>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowHeaderDropdown((prev) => !prev)}
+              className={`flex items-center gap-1.5 py-1.5 px-3 rounded-xl transition-all duration-200 text-[14.5px] font-medium cursor-pointer ${
+                isLightMode
+                  ? "text-[#141413] hover:bg-black/5"
+                  : "hover:bg-white/5 text-zinc-300 hover:text-zinc-100"
+              }`}
+            >
+              <span className="truncate max-w-[200px]">{chatTitle}</span>
+              <ChevronDown className="w-4 h-4 opacity-75 flex-shrink-0" />
+            </button>
+          )}
 
         {showHeaderDropdown && (() => {
           const currentSess = sessionsList.find((s) => s.id === currentSessionId);
@@ -246,12 +262,90 @@ export default function ChatHeader({
               <FileText className="w-4 h-4" />
             </button>
           )}
-          <button
-            type="button"
-            className="px-3.5 py-1.5 rounded-xl border border-zinc-800 bg-[#121215]/80 hover:bg-zinc-800/80 text-zinc-300 hover:text-white text-[13.5px] font-medium transition-all duration-200 cursor-pointer"
-          >
-            Share
-          </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowActionsMenu((prev) => !prev)}
+              className={`flex items-center justify-center w-8 h-8 rounded-xl border transition-all duration-200 cursor-pointer ${
+                isLightMode
+                  ? "border-transparent bg-transparent hover:bg-black/5 text-[#141413]"
+                  : "border-zinc-800 bg-[#121215]/80 hover:bg-zinc-800/80 text-zinc-300 hover:text-white"
+              }`}
+              aria-label="Conversation options"
+              title="More options"
+            >
+              <MoreVertical className="w-4 h-4" />
+            </button>
+
+            {showActionsMenu && (
+              <>
+                <div
+                  className="fixed inset-0 z-40 cursor-default"
+                  onClick={() => setShowActionsMenu(false)}
+                />
+                <div className="absolute right-0 top-full mt-2 w-52 rounded-2xl bg-[#141418] border border-zinc-800/80 p-1.5 shadow-none z-50 flex flex-col gap-0.5 animate-fadeIn">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowActionsMenu(false);
+                      onDownloadPdf?.();
+                    }}
+                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13.5px] text-zinc-200 hover:text-white hover:bg-zinc-800/70 transition-colors text-left cursor-pointer"
+                  >
+                    <Download className="w-4 h-4 text-zinc-300 flex-shrink-0" />
+                    <span>Download PDF</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={shareCopyState === "loading"}
+                    onClick={async () => {
+                      setShareCopyState("loading");
+                      try {
+                        let link: string | null = null;
+                        if (isSharedReadOnly && typeof window !== "undefined") {
+                          link = window.location.href;
+                        } else if (onShareLink) {
+                          link = await onShareLink();
+                        }
+                        if (link) {
+                          await navigator.clipboard.writeText(link);
+                          setShareCopyState("copied");
+                          setTimeout(() => {
+                            setShareCopyState("idle");
+                            setShowActionsMenu(false);
+                          }, 1200);
+                        } else {
+                          setShareCopyState("error");
+                          setTimeout(() => setShareCopyState("idle"), 2000);
+                        }
+                      } catch (err) {
+                        console.error("Failed to share link:", err);
+                        setShareCopyState("error");
+                        setTimeout(() => setShareCopyState("idle"), 2000);
+                      }
+                    }}
+                    className="flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13.5px] text-zinc-200 hover:text-white hover:bg-zinc-800/70 transition-colors text-left cursor-pointer disabled:opacity-60"
+                  >
+                    {shareCopyState === "copied" ? (
+                      <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                    ) : (
+                      <Link2 className="w-4 h-4 text-zinc-300 flex-shrink-0" />
+                    )}
+                    <span>
+                      {shareCopyState === "loading"
+                        ? "Creating link..."
+                        : shareCopyState === "copied"
+                        ? "Copied link"
+                        : shareCopyState === "error"
+                        ? "Failed to copy"
+                        : "Share as link"}
+                    </span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
 
           {showExportConfirm && (
             <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50 animate-fadeIn backdrop-blur-md">

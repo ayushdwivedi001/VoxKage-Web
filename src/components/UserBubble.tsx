@@ -10,9 +10,10 @@ interface UserBubbleProps {
   onImageClick: (url: string, rect: DOMRect) => void;
   onDocumentClick?: (file: Attachment) => void;
   onEditSave?: (messageId: string, newText: string) => Promise<void>;
+  readOnly?: boolean;
 }
 
-export default function UserBubble({ messageId, content, onImageClick, onDocumentClick, onEditSave }: UserBubbleProps) {
+export default function UserBubble({ messageId, content, onImageClick, onDocumentClick, onEditSave, readOnly = false }: UserBubbleProps) {
   const [expanded, setExpanded] = useState(false);
   const [needsClamp, setNeedsClamp] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
@@ -155,13 +156,15 @@ export default function UserBubble({ messageId, content, onImageClick, onDocumen
           {/* Action row containing Timestamp, Edit and Copy */}
           <div className="flex items-center gap-3.5 mt-1.5 pr-2.5 text-zinc-500 text-[12.5px] font-sans select-none">
             <span>{formatTime()}</span>
-            <button
-              onClick={handleStartEdit}
-              className="hover:text-zinc-200 transition-colors cursor-pointer"
-              title="Edit message"
-            >
-              <Edit3 className="w-3.5 h-3.5" />
-            </button>
+            {!readOnly && (
+              <button
+                onClick={handleStartEdit}
+                className="hover:text-zinc-200 transition-colors cursor-pointer"
+                title="Edit message"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               onClick={handleCopy}
               className="hover:text-zinc-200 transition-colors cursor-pointer"

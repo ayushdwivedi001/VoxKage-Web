@@ -273,6 +273,38 @@ export async function toggleSessionStar(sessionId: string, starred: boolean) {
   return apiRequest(`/sessions/${sessionId}/star?starred=${starred}`, "PUT");
 }
 
+export async function createSessionShareLink(
+  sessionId: string
+): Promise<{ share_token: string; share_path: string }> {
+  return apiRequest(`/sessions/${sessionId}/share`, "POST", {});
+}
+
+export async function fetchSharedSession(sessionId: string, shareToken: string) {
+  const res = await fetch(
+    `${BACKEND_URL}/sessions/shared/${encodeURIComponent(sessionId)}?share_token=${encodeURIComponent(shareToken)}`
+  );
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.detail || "Invalid or expired shared link.");
+  }
+  const data = await res.json();
+  return {
+    session: data.session || { id: sessionId, name: "Shared Chat" },
+    messages: data.messages || [],
+    contextPercent: data.context_percent || 0,
+  };
+}
+
+export async function cloneSharedSession(
+  sessionId: string,
+  shareToken: string
+): Promise<{ session_id: string; already_owned?: boolean; already_cloned?: boolean }> {
+  return apiRequest("/sessions/shared/clone", "POST", {
+    session_id: sessionId,
+    share_token: shareToken,
+  });
+}
+
 export async function fetchFavorites() {
   const res = await apiRequest("/user/favorites");
   return res.favorite_models || [];

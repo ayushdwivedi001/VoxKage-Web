@@ -101,6 +101,41 @@ def log_message(session_id: str, role: str, content: str) -> dict:
         raise HTTPException(status_code=500, detail="Failed to log message.")
     return res.data[0]
 
+
+def clone_session_for_user(source_session_id: str, source_owner_id: str, target_user_id: str) -> dict:
+    """Clone an existing session, its messages, and uploaded files into another user's workspace."""
+    import shutil
+    from datetime import datetime, timedelta, timezone
+
+    source_session = get_session(source_session_id, source_owner_id)
+    source_messages = get_session_messages(source_session_id)
+
+    new_session = create_session(target_user_id, source_session.get("name") or "Shared Chat")
+    new_session_id = new_session["id"]
+
+    src_uploads = os.path.join("uploads", str(source_session_id))
+    dst_uploads = os.path.join("uploads", str(new_session_id))
+    if os.path.exists(src_uploads):
+        shutil.copytree(src_uploads, dst_uploads, dirs_exist_ok=True)
+
+    if source_messages:
+        db = get_db()
+        base_time = datetime.now(timezone.utc)
+        src_prefix = f"/uploads/{source_session_id}/"
+        dst_prefix = f"/uploads/{new_session_id}/"
+        rows = []
+        for idx, msg in enumerate(source_messages):
+            content = (msg.get("content") or "").replace(src_prefix, dst_prefix)
+            rows.append({
+                "session_id": new_session_id,
+                "role": msg.get("role", "assistant"),
+                "content": content,
+                "timestamp": (base_time + timedelta(milliseconds=idx)).isoformat(),
+            })
+        execute_with_retry(db.table("messages").insert(rows))
+
+    return new_session
+
 def get_session_messages(session_id: str) -> list:
     db = get_db()
     res = execute_with_retry(db.table("messages").select("*").eq("session_id", session_id).order("timestamp", desc=False))

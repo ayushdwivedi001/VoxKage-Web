@@ -592,6 +592,7 @@ interface AssistantResponseBubbleProps {
   onRetry?: (messageId: string) => void;
   onSendPrompt?: (prompt: string) => void;
   onProceedPlan?: (title: string, comments: string[]) => void;
+  readOnly?: boolean;
 }
 
 export default function AssistantResponseBubble({
@@ -606,6 +607,7 @@ export default function AssistantResponseBubble({
   onRetry,
   onSendPrompt,
   onProceedPlan,
+  readOnly = false,
 }: AssistantResponseBubbleProps) {
   const [isThoughtsExpanded, setIsThoughtsExpanded] = useState(false);
   const [scheduleState, setScheduleState] = useState<"pending" | "success" | "cancelled" | null>(null);
@@ -1107,8 +1109,8 @@ export default function AssistantResponseBubble({
           title={msg.planTitle || "Implementation Plan"}
           content={finalContent}
           isLightMode={isLightMode}
-          onProceed={onProceedPlan}
-          isExecuted={msg.isPlanExecuted}
+          onProceed={readOnly ? undefined : onProceedPlan}
+          isExecuted={readOnly ? true : msg.isPlanExecuted}
         />
       ) : (
         msg.status !== "thinking" && finalContent && (
@@ -1172,7 +1174,19 @@ export default function AssistantResponseBubble({
       {/* --- Dynamic Schedule Setup Widget --- */}
       {msg.status !== "thinking" && scheduleSetup && (
         <div className="w-full max-w-full flex justify-center">
-          {scheduleState === "success" ? (
+          {readOnly ? (
+            <div className="my-4 w-full p-4 bg-[#efe9de] [.dark_&]:bg-[#1c1c20] border border-[#c3c2b7] [.dark_&]:border-zinc-800 rounded-xl text-[#141413] [.dark_&]:text-zinc-200 flex items-center gap-3">
+              <Clock className="w-5 h-5 text-[#6c6a64] shrink-0" />
+              <div>
+                <h4 className="font-sans text-[14px] font-medium">
+                  Scheduled Task: {scheduleSetup.suggested_name}
+                </h4>
+                <p className="text-[12.5px] text-[#6c6a64] [.dark_&]:text-zinc-400">
+                  {scheduleSetup.timings} ({scheduleSetup.cron})
+                </p>
+              </div>
+            </div>
+          ) : scheduleState === "success" ? (
             <div className="my-4 w-full p-4 bg-blue-950/20 border border-blue-500/25 rounded-lg text-zinc-100 flex items-center gap-3">
               <Check className="w-5.5 h-5.5 text-blue-500 shrink-0" />
               <div>
@@ -1316,53 +1330,57 @@ export default function AssistantResponseBubble({
             >
               <Volume2 className="w-4 h-4" />
             </button>
-            <button
-              type="button"
-              onClick={handleThumbsUp}
-              className={`transition-colors cursor-pointer ${
-                feedbackChoice === "thumbs_up"
-                  ? "text-white [.light_&]:text-[#141413]"
-                  : "hover:text-zinc-300 [.light_&]:hover:text-[#141413]"
-              }`}
-              aria-label="Thumbs up"
-              title="Thumbs up"
-            >
-              {feedbackChoice === "thumbs_up" ? (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4">
-                  <path d="M7.493 18.5c-.425 0-.82-.236-.975-.632A7.48 7.48 0 0 1 6 15.125c0-1.75.599-3.358 1.602-4.634.151-.192.373-.309.6-.397.473-.183.89-.514 1.212-.924a9.042 9.042 0 0 1 2.861-2.4c.723-.384 1.35-.956 1.653-1.715a4.498 4.498 0 0 0 .322-1.672V3a.75.75 0 0 1 .75-.75 2.25 2.25 0 0 1 2.25 2.25c0 1.152-.26 2.243-.723 3.218-.266.558.107 1.282.725 1.282m0 0h3.126c1.026 0 1.945.694 2.054 1.715.045.422.068.85.068 1.285a11.95 11.95 0 0 1-2.649 7.521c-.388.482-.987.729-1.605.729H14.23c-.483 0-.964-.078-1.423-.23l-3.114-1.04a4.501 4.501 0 0 0-1.423-.23h-.777ZM2.331 10.727a11.969 11.969 0 0 0-.831 4.398 12 12 0 0 0 .52 3.507C2.28 19.482 3.105 20 3.996 20H4.5c.324 0 .638-.09.902-.266a.75.75 0 0 0 .348-.638v-7.5a.75.75 0 0 0-.35-.64 2.985 2.985 0 0 1-.646-.51c-.345-.376-.7-.822-.955-1.215-.241-.37-.558-.65-.918-.65h-.082a1.5 1.5 0 0 0-1.468 1.55Z" />
-                </svg>
-              ) : (
-                <ThumbsUp className="w-4 h-4" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={handleThumbsDownClick}
-              className={`transition-colors cursor-pointer ${
-                feedbackChoice === "thumbs_down"
-                  ? "text-white [.light_&]:text-[#141413]"
-                  : "hover:text-zinc-300 [.light_&]:hover:text-[#141413]"
-              }`}
-              aria-label="Thumbs down"
-              title="Thumbs down"
-            >
-              {feedbackChoice === "thumbs_down" ? (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4">
-                  <path d="M15.73 5.5h1.035A7.465 7.465 0 0 1 18 9.625a7.465 7.465 0 0 1-1.235 4.125h-.148c-.806 0-1.534.446-2.031 1.08a9.04 9.04 0 0 1-2.861 2.4c-.723.384-1.35.956-1.653 1.715a4.499 4.499 0 0 0-.322 1.672v.633A.75.75 0 0 1 9 21a2.25 2.25 0 0 1-2.25-2.25c0-1.152.26-2.243.723-3.218.266-.558-.107-1.282-.725-1.282H3.622c-1.026 0-1.945-.694-2.054-1.715A12.137 12.137 0 0 1 1.5 12.25c0-2.848.992-5.464 2.649-7.521C4.537 4.247 5.136 4 5.754 4H9.77a4.5 4.5 0 0 1 1.423.23l3.114 1.04a4.5 4.5 0 0 0 1.423.23ZM21.669 14.023c.536-1.362.831-2.845.831-4.398 0-1.22-.182-2.398-.52-3.507-.26-.85-1.084-1.368-1.975-1.368H19.5c-.325 0-.638.09-.902.266a.75.75 0 0 0-.348.638v7.5c0 .258.126.495.348.637.473.297.898.686 1.08 1.188.012.032.023.065.033.098.12.33.267.65.436.958a.75.75 0 0 0 1.335-.683 9.88 9.88 0 0 1-.433-.948Z" />
-                </svg>
-              ) : (
-                <ThumbsDown className="w-4 h-4" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={handleRetry}
-              className="hover:text-zinc-300 [.light_&]:hover:text-[#141413] transition-colors cursor-pointer"
-              aria-label="Retry response"
-              title="Retry response"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
+            {!readOnly && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleThumbsUp}
+                  className={`transition-colors cursor-pointer ${
+                    feedbackChoice === "thumbs_up"
+                      ? "text-white [.light_&]:text-[#141413]"
+                      : "hover:text-zinc-300 [.light_&]:hover:text-[#141413]"
+                  }`}
+                  aria-label="Thumbs up"
+                  title="Thumbs up"
+                >
+                  {feedbackChoice === "thumbs_up" ? (
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4">
+                      <path d="M7.493 18.5c-.425 0-.82-.236-.975-.632A7.48 7.48 0 0 1 6 15.125c0-1.75.599-3.358 1.602-4.634.151-.192.373-.309.6-.397.473-.183.89-.514 1.212-.924a9.042 9.042 0 0 1 2.861-2.4c.723-.384 1.35-.956 1.653-1.715a4.498 4.498 0 0 0 .322-1.672V3a.75.75 0 0 1 .75-.75 2.25 2.25 0 0 1 2.25 2.25c0 1.152-.26 2.243-.723 3.218-.266.558.107 1.282.725 1.282m0 0h3.126c1.026 0 1.945.694 2.054 1.715.045.422.068.85.068 1.285a11.95 11.95 0 0 1-2.649 7.521c-.388.482-.987.729-1.605.729H14.23c-.483 0-.964-.078-1.423-.23l-3.114-1.04a4.501 4.501 0 0 0-1.423-.23h-.777ZM2.331 10.727a11.969 11.969 0 0 0-.831 4.398 12 12 0 0 0 .52 3.507C2.28 19.482 3.105 20 3.996 20H4.5c.324 0 .638-.09.902-.266a.75.75 0 0 0 .348-.638v-7.5a.75.75 0 0 0-.35-.64 2.985 2.985 0 0 1-.646-.51c-.345-.376-.7-.822-.955-1.215-.241-.37-.558-.65-.918-.65h-.082a1.5 1.5 0 0 0-1.468 1.55Z" />
+                    </svg>
+                  ) : (
+                    <ThumbsUp className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleThumbsDownClick}
+                  className={`transition-colors cursor-pointer ${
+                    feedbackChoice === "thumbs_down"
+                      ? "text-white [.light_&]:text-[#141413]"
+                      : "hover:text-zinc-300 [.light_&]:hover:text-[#141413]"
+                  }`}
+                  aria-label="Thumbs down"
+                  title="Thumbs down"
+                >
+                  {feedbackChoice === "thumbs_down" ? (
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4">
+                      <path d="M15.73 5.5h1.035A7.465 7.465 0 0 1 18 9.625a7.465 7.465 0 0 1-1.235 4.125h-.148c-.806 0-1.534.446-2.031 1.08a9.04 9.04 0 0 1-2.861 2.4c-.723.384-1.35.956-1.653 1.715a4.499 4.499 0 0 0-.322 1.672v.633A.75.75 0 0 1 9 21a2.25 2.25 0 0 1-2.25-2.25c0-1.152.26-2.243.723-3.218.266-.558-.107-1.282-.725-1.282H3.622c-1.026 0-1.945-.694-2.054-1.715A12.137 12.137 0 0 1 1.5 12.25c0-2.848.992-5.464 2.649-7.521C4.537 4.247 5.136 4 5.754 4H9.77a4.5 4.5 0 0 1 1.423.23l3.114 1.04a4.5 4.5 0 0 0 1.423.23ZM21.669 14.023c.536-1.362.831-2.845.831-4.398 0-1.22-.182-2.398-.52-3.507-.26-.85-1.084-1.368-1.975-1.368H19.5c-.325 0-.638.09-.902.266a.75.75 0 0 0-.348.638v7.5c0 .258.126.495.348.637.473.297.898.686 1.08 1.188.012.032.023.065.033.098.12.33.267.65.436.958a.75.75 0 0 0 1.335-.683 9.88 9.88 0 0 1-.433-.948Z" />
+                    </svg>
+                  ) : (
+                    <ThumbsDown className="w-4 h-4" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRetry}
+                  className="hover:text-zinc-300 [.light_&]:hover:text-[#141413] transition-colors cursor-pointer"
+                  aria-label="Retry response"
+                  title="Retry response"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                </button>
+              </>
+            )}
           </div>
           
           {feedbackToast && (
