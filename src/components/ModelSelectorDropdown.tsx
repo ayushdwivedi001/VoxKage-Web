@@ -43,46 +43,52 @@ export default function ModelSelectorDropdown({
 
       {/* Models List Scroll Container */}
       <div className="flex flex-col gap-0.5 max-h-[220px] overflow-y-auto custom-vscode-scrollbar pr-0.5">
-        {favourites.map((model) => {
-          const isSelected = selectedModel === model.name;
-          const isClickable = !model.unavailable;
+        {favourites.length === 0 ? (
+          <div className="px-3.5 py-2.5 text-[12px] text-zinc-500">
+            No favourite models yet. Star models in More models.
+          </div>
+        ) : (
+          favourites.map((model) => {
+            const isSelected = selectedModel === model.name;
+            const isClickable = !model.unavailable;
 
-          return (
-            <button
-              key={model.name}
-              type="button"
-              disabled={model.unavailable}
-              onClick={() => {
-                if (isClickable) {
-                  onSelectModel(model.name);
-                }
-              }}
-              className={`flex flex-col w-full text-left px-3.5 py-2.5 rounded-xl transition-all duration-200 ${
-                model.unavailable
-                  ? "opacity-40 cursor-not-allowed"
-                  : "hover:bg-white/10 cursor-pointer"
-              }`}
-            >
-              <div className="flex items-center justify-between w-full">
-                <span className="text-[13.5px] font-medium text-zinc-100">
-                  {model.name}
-                </span>
-                
-                {/* Checkmark or Upgrade badge */}
-                {isSelected ? (
-                  <Check className="w-4 h-4 text-blue-400 stroke-[2.5]" />
-                ) : model.requiresUpgrade ? (
-                  <span className="px-2 py-0.5 rounded-full text-[9.5px] font-medium bg-white/10 text-zinc-300 border border-white/10">
-                    Upgrade
+            return (
+              <button
+                key={model.name}
+                type="button"
+                disabled={model.unavailable}
+                onClick={() => {
+                  if (isClickable) {
+                    onSelectModel(model.name);
+                  }
+                }}
+                className={`flex flex-col w-full text-left px-3.5 py-2.5 rounded-xl transition-all duration-200 ${
+                  model.unavailable
+                    ? "opacity-40 cursor-not-allowed"
+                    : "hover:bg-white/10 cursor-pointer"
+                }`}
+              >
+                <div className="flex items-center justify-between w-full">
+                  <span className="text-[13.5px] font-medium text-zinc-100">
+                    {model.name}
                   </span>
-                ) : null}
-              </div>
-              <span className="text-[11.5px] text-zinc-400 font-normal mt-0.5">
-                {model.desc}
-              </span>
-            </button>
-          );
-        })}
+                  
+                  {/* Checkmark or Upgrade badge */}
+                  {isSelected ? (
+                    <Check className="w-4 h-4 text-blue-400 stroke-[2.5]" />
+                  ) : model.requiresUpgrade ? (
+                    <span className="px-2 py-0.5 rounded-full text-[9.5px] font-medium bg-white/10 text-zinc-300 border border-white/10">
+                      Upgrade
+                    </span>
+                  ) : null}
+                </div>
+                <span className="text-[11.5px] text-zinc-400 font-normal mt-0.5">
+                  {model.desc}
+                </span>
+              </button>
+            );
+          })
+        )}
       </div>
 
       {/* Separator line */}

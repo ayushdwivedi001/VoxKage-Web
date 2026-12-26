@@ -86,22 +86,17 @@ async def generate_suggestion_pills(query: str) -> List[str]:
     )
 
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            res = await client.post(
-                "https://opencode.ai/zen/v1/chat/completions",
-                json={
-                    "model": "deepseek-v4-flash-free",
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.4
-                }
-            )
-            if res.status_code == 200:
-                content = res.json()["choices"][0]["message"]["content"]
-                match = re.search(r'\[.*\]', content, re.DOTALL)
-                if match:
-                    parsed = json.loads(match.group(0))
-                    if isinstance(parsed, list) and len(parsed) >= 4:
-                        return [str(c).strip() for c in parsed[:8]]
+        from kilo_client import query_kilo_ai, DEFAULT_KILO_FALLBACK_MODEL
+        content = await query_kilo_ai(
+            prompt=prompt,
+            model_key=DEFAULT_KILO_FALLBACK_MODEL,
+            system_prompt="You are a concise search chip generator."
+        )
+        match = re.search(r'\[.*\]', content, re.DOTALL)
+        if match:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, list) and len(parsed) >= 4:
+                return [str(c).strip() for c in parsed[:8]]
     except Exception as err:
         print(f"[-] Pill LLM notice: {err}")
 
@@ -280,12 +275,12 @@ async def curate_search_query_with_ai(
     initial_query: str,
     image_title: str,
     image_url: str = "",
-    selected_model: str = "DeepSeek V4 Flash",
-    provider: str = "opencode"
+    selected_model: str = "kilo-auto/free",
+    provider: str = "kilo"
 ) -> str:
     """
-    Synthesizes a targeted 5-anchor visual search query using the user's SELECTED MODEL.
-    Enforces candidate fallback strategy: Selected Model -> Mimo 2.5 Free -> OpenRouter Free -> Step 3.7 Flash Free.
+    Synthesizes a targeted 5-anchor visual search query using the user's SELECTED MODEL on Kilo Code.
+    Enforces candidate fallback strategy: Selected Model -> Nemotron 3.5 Super VL Free -> Auto Free -> OpenRouter Free.
     Strictly bans natural language sentences, numbers, and outputs 5 comma-separated terms.
     """
     clean_init = initial_query.strip()
@@ -324,54 +319,36 @@ async def curate_search_query_with_ai(
         f"Output ONLY the 5 comma-separated terms. No markdown, no quotes."
     )
 
-    is_kilo = (provider or "").strip().lower() == "kilo"
+    from kilo_client import query_kilo_ai, DEFAULT_KILO_FALLBACK_MODEL, DEFAULT_KILO_VISION_FALLBACK_MODEL
 
-    # Build multi-provider candidate strategies for image curation
-    candidates = []
-    # 1. Primary selected model
-    candidates.append(("kilo" if is_kilo else "opencode", selected_model))
-    # 2. Mimo 2.5 Free (OpenCode)
-    if not (not is_kilo and selected_model.lower() in ["mimo 2.5 free", "mimo-v2.5-free"]):
-        candidates.append(("opencode", "mimo-v2.5-free"))
-    # 3. OpenRouter Free Models Router (Kilo)
-    candidates.append(("kilo", "openrouter/free"))
-    # 4. Step 3.7 Flash Free (Kilo)
-    candidates.append(("kilo", "stepfun/step-3.7-flash:free"))
+    # Build Kilo Code candidate strategies for image curation (prioritize user's selected model first)
+    candidates = [selected_model]
+    for fb in (DEFAULT_KILO_VISION_FALLBACK_MODEL, DEFAULT_KILO_FALLBACK_MODEL, "openrouter/free"):
+        if fb not in candidates:
+            candidates.append(fb)
 
-    # 1. Attempt Multimodal Payload across provider candidates
-    for p_name, m_name in candidates:
+    # 1. Attempt Multimodal Payload across Kilo candidates
+    for m_name in candidates:
         try:
-            if p_name == "kilo":
-                from kilo_client import query_kilo_ai
-                ai_res = await query_kilo_ai(prompt=prompt, model_key=m_name, image_url=image_url)
-            else:
-                from opencode_client import query_opencode_zen
-                ai_res = await query_opencode_zen(prompt=prompt, model_key=m_name, image_url=image_url)
-
+            ai_res = await query_kilo_ai(prompt=prompt, model_key=m_name, image_url=image_url)
             clean_ai = sanitize_5_anchor_query(ai_res, clean_init)
             if clean_ai and len(clean_ai) > 2 and not clean_ai.lower().startswith("error"):
-                print(f"[+] VoxKage 5-Anchor Multimodal AI Curated Query via {p_name.upper()} model '{m_name}': {clean_ai}")
+                print(f"[+] VoxKage 5-Anchor Multimodal AI Curated Query via Kilo model '{m_name}': {clean_ai}")
                 return clean_ai
         except Exception as e:
-            print(f"[-] Multimodal query notice for {p_name.upper()} model '{m_name}': {e}. Trying next candidate...")
+            print(f"[-] Multimodal query notice for Kilo model '{m_name}': {e}. Trying next candidate...")
 
-    # 2. Fallback to Text-Only Payload across candidates
+    # 2. Fallback to Text-Only Payload across Kilo candidates
     text_prompt = f"Image URL: {image_url}\n{prompt}"
-    for p_name, m_name in candidates:
+    for m_name in candidates:
         try:
-            if p_name == "kilo":
-                from kilo_client import query_kilo_ai
-                ai_res = await query_kilo_ai(prompt=text_prompt, model_key=m_name, image_url=None)
-            else:
-                from opencode_client import query_opencode_zen
-                ai_res = await query_opencode_zen(prompt=text_prompt, model_key=m_name, image_url=None)
-
+            ai_res = await query_kilo_ai(prompt=text_prompt, model_key=m_name, image_url=None)
             clean_ai = sanitize_5_anchor_query(ai_res, clean_init)
             if clean_ai and len(clean_ai) > 2 and not clean_ai.lower().startswith("error"):
-                print(f"[+] VoxKage 5-Anchor Text Fallback Curated Query via {p_name.upper()} model '{m_name}': {clean_ai}")
+                print(f"[+] VoxKage 5-Anchor Text Fallback Curated Query via Kilo model '{m_name}': {clean_ai}")
                 return clean_ai
         except Exception as e:
-            print(f"[-] Text fallback query notice for {p_name.upper()} model '{m_name}': {e}. Trying next candidate...")
+            print(f"[-] Text fallback query notice for Kilo model '{m_name}': {e}. Trying next candidate...")
 
     print(f"[*] Returning clean visual feature fallback query: {fallback_query}")
     return fallback_query
@@ -383,8 +360,8 @@ async def search_related_pinterest_pins(
     initial_query: str = "",
     image_title: str = "",
     image_url: str = "",
-    selected_model: str = "DeepSeek V4 Flash",
-    provider: str = "opencode",
+    selected_model: str = "kilo-auto/free",
+    provider: str = "kilo",
     limit: int = 24
 ) -> Dict[str, Any]:
     """

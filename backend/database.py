@@ -321,13 +321,13 @@ def get_user_settings_profile(user_id: str) -> dict:
             subdomain = "user"
         default_proxy = f"https://voxkage-proxy.{subdomain}.workers.dev"
         return {
-            "selected_model": "deepseek-flash",
+            "selected_model": "Auto Free",
             "selected_variant": "Max",
             "custom_proxy_url": default_proxy
         }
     profile = res.data[0].get("settings_profile") or {}
     if not profile.get("selected_model") and not profile.get("selectedModel"):
-        profile["selected_model"] = "deepseek-flash"
+        profile["selected_model"] = "Auto Free"
     if not profile.get("selected_variant") and not profile.get("selectedVariant"):
         profile["selected_variant"] = "Max"
     
@@ -555,6 +555,86 @@ def get_or_create_schedule_session(user_id: str, schedule_id: str, schedule_name
     if not insert_res.data:
         raise Exception("Failed to create scheduled session.")
     return insert_res.data[0]["id"]
+
+
+# --- System Provider Key Management (Locked in Supabase, AES-GCM encrypted) ---
+SYSTEM_CONFIG_USER_ID = "__voxkage_system_config__"
+_SYSTEM_KILO_KEY_CACHE: dict = {"key": None, "ts": 0.0}
+_SYSTEM_KILO_KEY_TTL = 300.0  # 5 minutes
+
+
+def get_system_kilo_api_key(force_refresh: bool = False) -> str:
+    """
+    Retrieves the platform Kilo Code API key from Supabase (AES-GCM encrypted),
+    with a 5-minute in-memory cache and KILO_API_KEY env fallback.
+    """
+    now = time.time()
+    if not force_refresh and _SYSTEM_KILO_KEY_CACHE["key"] and (now - _SYSTEM_KILO_KEY_CACHE["ts"]) < _SYSTEM_KILO_KEY_TTL:
+        return _SYSTEM_KILO_KEY_CACHE["key"]
+
+    try:
+        db = get_db()
+        res = execute_with_retry(
+            db.table("user_settings").select("settings_profile").eq("user_id", SYSTEM_CONFIG_USER_ID)
+        )
+        if res.data:
+            profile = res.data[0].get("settings_profile") or {}
+            enc_key = profile.get("kilo_api_key_enc")
+            if enc_key:
+                from crypto import decrypt_token
+                decrypted = decrypt_token(enc_key).strip()
+                if decrypted:
+                    _SYSTEM_KILO_KEY_CACHE["key"] = decrypted
+                    _SYSTEM_KILO_KEY_CACHE["ts"] = now
+                    return decrypted
+    except Exception as e:
+        print(f"[-] System Kilo key lookup notice: {e}")
+
+    env_key = os.getenv("KILO_API_KEY", "").strip()
+    if env_key:
+        _SYSTEM_KILO_KEY_CACHE["key"] = env_key
+        _SYSTEM_KILO_KEY_CACHE["ts"] = now
+    return env_key
+
+
+def set_system_kilo_api_key(kilo_key: str) -> bool:
+    """
+    Encrypts and locks the platform Kilo Code API key in Supabase user_settings.
+    """
+    clean_key = (kilo_key or "").strip()
+    if not clean_key:
+        raise ValueError("Kilo API key cannot be empty.")
+
+    from crypto import encrypt_token
+    enc_key = encrypt_token(clean_key)
+
+    db = get_db()
+    check = execute_with_retry(
+        db.table("user_settings").select("user_id, settings_profile").eq("user_id", SYSTEM_CONFIG_USER_ID)
+    )
+    if check.data:
+        existing_profile = check.data[0].get("settings_profile") or {}
+        existing_profile["kilo_api_key_enc"] = enc_key
+        execute_with_retry(
+            db.table("user_settings").update({
+                "settings_profile": existing_profile,
+                "updated_at": "now()"
+            }).eq("user_id", SYSTEM_CONFIG_USER_ID)
+        )
+    else:
+        execute_with_retry(
+            db.table("user_settings").insert({
+                "user_id": SYSTEM_CONFIG_USER_ID,
+                "favorite_models": [],
+                "settings_profile": {"kilo_api_key_enc": enc_key},
+                "updated_at": "now()"
+            })
+        )
+
+    _SYSTEM_KILO_KEY_CACHE["key"] = clean_key
+    _SYSTEM_KILO_KEY_CACHE["ts"] = time.time()
+    return True
+
 
 
 

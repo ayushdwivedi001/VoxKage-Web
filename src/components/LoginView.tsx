@@ -131,7 +131,7 @@ export default function LoginView({
       question: "What is VoxKage and how does it work?",
       answer: (
         <span>
-          VoxKage is your living AI assistant designed to stay right at your side.<br></br> Instead of locking you into a single rigid LLM brain, VoxKage operates on a Bring-Your-Own-Key (BYOK) architecture — putting complete data privacy, model flexibility, and absolute control directly into your hands.
+          VoxKage is your living AI assistant designed to stay right at your side.<br></br> Powered by Kilo Code&apos;s model gateway, VoxKage gives you instant access to free and premium models right after signing in — putting model flexibility, memory, and agentic tools directly into your hands.
         </span>
       ),
     },
@@ -156,25 +156,7 @@ export default function LoginView({
           >
             GitHub
           </a>
-          .<br></br> It follows a Bring-Your-Own-Key (BYOK) workflow, so if you're paying for anything, it's strictly your own API key.<br></br><br></br> You can get your free high-speed models from both OpenCode and Kilo Code without rate limits at{" "}
-          <a
-            href="https://opencode.ai/auth"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-blue-400 hover:underline font-medium"
-          >
-            opencode.ai/auth
-          </a>
-          {" "}and{" "}
-          <a
-            href="https://kilo.ai"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-blue-400 hover:underline font-medium"
-          >
-            kilo.ai
-          </a>
-          , and paste them when logging into VoxKage or add more API Providers via the Settings tab.
+          .<br></br> Just create an account or sign in with Google to immediately access free high-speed Kilo Code models across both desktop and mobile, or select upgraded models whenever available.
         </span>
       ),
     },
@@ -886,7 +868,7 @@ export default function LoginView({
               Next-Gen Agentic OS Workspace
             </h2>
             <p className="text-zinc-400 text-[13.5px] leading-relaxed">
-              Experience dynamic model selection, seamless multi-provider APIs (OpenCode Zen & Kilo Code), and multi-turn autonomous tool execution right from your browser.
+              Experience dynamic Kilo Code model selection, synced favourites across devices, and multi-turn autonomous tool execution right from your browser.
             </p>
           </div>
 

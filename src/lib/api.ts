@@ -293,54 +293,24 @@ export async function saveSettingsProfile(profile: any) {
   return res.settings_profile || {};
 }
 
-export async function fetchModels(): Promise<string[]> {
+export async function fetchModels(): Promise<any[]> {
   try {
     return await apiRequest("/models");
   } catch (e) {
-    console.error("Failed to fetch models, returning defaults:", e);
-    return ["deepseek-v4-flash-free", "gemini-3.5-flash", "claude-sonnet-4", "mimo-v2.5-free"];
+    console.error("Failed to fetch Kilo models:", e);
+    return [];
   }
 }
 
-export async function fetchKiloModels(kiloKey: string): Promise<any[]> {
-  if (!kiloKey) return [];
-  // 1. Try FastAPI backend endpoint first
+export async function fetchKiloModels(kiloKey?: string): Promise<any[]> {
   try {
-    const res = await apiRequest(`/models/kilo?kilo_api_key=${encodeURIComponent(kiloKey.trim())}`);
+    const query = kiloKey && kiloKey.trim() ? `?kilo_api_key=${encodeURIComponent(kiloKey.trim())}` : "";
+    const res = await apiRequest(`/models/kilo${query}`);
     if (Array.isArray(res) && res.length > 0) {
       return res;
     }
   } catch (e) {
-    console.warn("Backend /models/kilo unavailable, attempting direct client fetch:", e);
-  }
-
-  // 2. Direct client-side fetch fallback
-  try {
-    const res = await fetch("https://api.kilo.ai/api/gateway/models", {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${kiloKey.trim()}`,
-        Accept: "application/json",
-      },
-    });
-    if (res.ok) {
-      const json = await res.json();
-      const data = json.data || [];
-      return data.map((m: any) => {
-        const isFree = m.isFree || m.id.endsWith(":free");
-        return {
-          name: m.name || m.id,
-          api_key: m.id,
-          provider: "kilo",
-          desc: m.description || (isFree ? "Free Model" : "Paid Model"),
-          isFree,
-          requiresUpgrade: !isFree,
-        };
-      });
-    }
-  } catch (e) {
-    // Silent recovery if direct client fetch hits network drop/CORS preflight
-    console.warn("Direct fetch to Kilo models unavailable:", e);
+    console.warn("Backend /models/kilo unavailable:", e);
   }
   return [];
 }

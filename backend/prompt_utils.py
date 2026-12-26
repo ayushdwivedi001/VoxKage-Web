@@ -1,42 +1,6 @@
-import os
-import json
-import requests
-import httpx
-from fastapi import HTTPException
-
-OPENCODE_BASE_URL = "https://opencode.ai/zen/v1"
-
-def get_opencode_model(model_key: str) -> str:
-    """
-    Dynamically resolves OpenCode API model IDs without hardcoded dictionaries.
-    If model_key is already a valid model ID (e.g., deepseek-v4-flash-free, gemini-3.5-flash),
-    returns model_key directly. Otherwise dynamically matches normalized model slugs.
-    """
-    if not model_key:
-        return "deepseek-v4-flash-free"
-    
-    clean_key = model_key.strip()
-    
-    # 1. Known OpenCode raw model IDs
-    if clean_key in ["deepseek-v4-flash-free", "gemini-3.5-flash", "claude-sonnet-4", "mimo-v2.5-free", "gpt-4o"]:
-        return clean_key
-
-    # 2. Dynamic normalized trait matching
-    key_lower = clean_key.lower()
-    if "deepseek" in key_lower:
-        return "deepseek-v4-flash-free"
-    elif "gemini" in key_lower:
-        return "gemini-3.5-flash"
-    elif "claude" in key_lower:
-        return "claude-sonnet-4"
-    elif "mimo" in key_lower:
-        return "mimo-v2.5-free"
-
-    return clean_key
-
 def sanitize_history_roles(history: list) -> list:
     """
-    Sanitizes message history by mapping non-standard roles (like 'laptop') 
+    Sanitizes message history by mapping non-standard roles (like 'laptop')
     to standard roles (like 'user') to prevent upstream LLM API errors.
     """
     sanitized = []
@@ -49,15 +13,16 @@ def sanitize_history_roles(history: list) -> list:
         else:
             role = getattr(msg, "role", None)
             content = getattr(msg, "content", None) or ""
-            
+
         if role == "laptop":
             role = "user"
             content = f"[Laptop Command Output]:\n{content}"
         elif role not in ("system", "user", "assistant", "tool"):
             role = "user"
-            
+
         sanitized.append({"role": role, "content": content})
     return sanitized
+
 
 def get_system_prompt() -> str:
     """
@@ -113,176 +78,3 @@ def get_system_prompt() -> str:
         "1. MANDATORY MEMORY RECALL ON UNCERTAINTY / PERSONAL QUERIES: Whenever the user asks any personal question, query about their habits, preferences, past technical setup, deployment link, website name, or historical choices, you MUST NEVER guess, speculate, hallucinate, or claim that you do not know or do not have memory stored. You MUST first check your USER SOUL PROFILE MEMORIES context. If the requested information is not immediately visible in the active prompt context, you MUST call your memory recall tool ('recall_user' or 'search_memory') to retrieve the facts from memory before answering.\n"
         "2. AUTONOMOUS PROACTIVE SOUL LOGGING: Whenever the user shares anything personal—including their life story, preferences, technical hurdles, communication style, favorite apps/media, interests, goals, or insights from uploaded images/files—you MUST proactively invoke your memory logging tool ('remember_user') to note down these facts into memory. Do not wait for the user to explicitly tell you 'remember this'."
     )
-
-
-def is_opencode_vision_model(model_id: str) -> bool:
-    m = (model_id or "").lower()
-    return any(v in m for v in ["gemini", "claude", "mimo", "stepfun", "vision", "vl", "gpt-4o"])
-
-async def query_opencode_zen(
-    prompt: str,
-    model_key: str = "deepseek-flash",
-    history: list = None,
-    image_url: str = None
-) -> str:
-    api_key = os.getenv("OPENCODE_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="OPENCODE_API_KEY environment variable is not configured.")
-
-    model_id = get_opencode_model(model_key)
-    url = f"{OPENCODE_BASE_URL}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
-
-    messages = []
-    # Use lightweight prompt if single-turn utility call, or full system prompt if chat turn
-    if history:
-        messages.append({
-            "role": "system",
-            "content": get_system_prompt()
-        })
-        for msg in sanitize_history_roles(history):
-            messages.append({"role": msg["role"], "content": msg["content"]})
-    else:
-        messages.append({
-            "role": "system",
-            "content": "You are VoxKage's AI Image Search Query Synthesizer."
-        })
-
-    if image_url and is_opencode_vision_model(model_id):
-        user_content = [
-            {"type": "image_url", "image_url": {"url": image_url}},
-            {"type": "text", "text": prompt}
-        ]
-    elif image_url:
-        user_content = f"Image URL: {image_url}\n{prompt}"
-    else:
-        user_content = prompt
-
-    messages.append({"role": "user", "content": user_content})
-
-    payload = {
-        "model": model_id,
-        "messages": messages,
-        "temperature": 0.7,
-        "stream": False
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(url, headers=headers, json=payload)
-            if response.status_code == 200:
-                data = response.json()
-                choice = data.get("choices", [{}])[0]
-                msg = choice.get("message", {})
-                return msg.get("content") or choice.get("text") or msg.get("reasoning") or ""
-            
-            # If multimodal array was used and failed (e.g. 400 invalid request for text-only model), retry with text fallback
-            if image_url and is_opencode_vision_model(model_id):
-                print(f"[-] OpenCode multimodal payload returned {response.status_code}. Retrying with text prompt fallback...")
-                fallback_messages = [
-                    {"role": "system", "content": "You are VoxKage's AI Image Search Query Synthesizer."},
-                    {"role": "user", "content": f"Image URL: {image_url}\n{prompt}"}
-                ]
-                fb_payload = {**payload, "messages": fallback_messages}
-                fb_res = await client.post(url, headers=headers, json=fb_payload)
-                if fb_res.status_code == 200:
-                    data_fb = fb_res.json()
-                    choice_fb = data_fb.get("choices", [{}])[0]
-                    msg_fb = choice_fb.get("message", {})
-                    return msg_fb.get("content") or choice_fb.get("text") or msg_fb.get("reasoning") or ""
-
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=f"OpenCode API returned an error: {response.text}"
-            )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to query OpenCode Zen API: {str(e)}")
-
-
-def stream_opencode_zen(prompt: str, model_key: str = "deepseek-flash", history: list = None):
-    api_key = os.getenv("OPENCODE_API_KEY")
-    if not api_key:
-        yield f"data: {json.dumps({'error': 'OPENCODE_API_KEY not configured on backend'})}\n\n"
-        return
-
-    model_id = get_opencode_model(model_key)
-    url = f"{OPENCODE_BASE_URL}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
-
-    messages = [
-        {
-            "role": "system",
-            "content": get_system_prompt()
-        }
-    ]
-
-    if history:
-        for msg in sanitize_history_roles(history):
-            messages.append({"role": msg["role"], "content": msg["content"]})
-
-    messages.append({"role": "user", "content": prompt})
-
-    payload = {
-        "model": model_id,
-        "messages": messages,
-        "temperature": 0.7,
-        "stream": True
-    }
-
-    try:
-        response = requests.post(url, headers=headers, json=payload, stream=True, timeout=60)
-        if response.status_code != 200:
-            yield f"data: {json.dumps({'error': f'Upstream error: {response.text}'})}\n\n"
-            return
-
-        for line in response.iter_lines():
-            if line:
-                decoded_line = line.decode('utf-8')
-                if decoded_line.startswith("data: "):
-                    data_str = decoded_line[6:].strip()
-                    if data_str == "[DONE]":
-                        yield "data: [DONE]\n\n"
-                        break
-                    
-                    try:
-                        chunk = json.loads(data_str)
-                        delta = chunk["choices"][0]["delta"].get("content", "")
-                        if delta:
-                            yield f"data: {json.dumps({'delta': delta})}\n\n"
-                    except Exception:
-                        pass
-    except Exception as e:
-        yield f"data: {json.dumps({'error': f'Request failed: {str(e)}'})}\n\n"
-
-
-def list_opencode_models() -> list:
-    api_key = os.getenv("OPENCODE_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="OPENCODE_API_KEY environment variable is not configured.")
-
-    url = f"{OPENCODE_BASE_URL}/models"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-    }
-
-    try:
-        response = requests.get(url, headers=headers, timeout=15)
-        if response.status_code == 200:
-            data = response.json()
-            models_list = [m["id"] for m in data.get("data", [])]
-            return models_list
-        else:
-            raise HTTPException(
-                status_code=response.status_code,
-                detail=f"OpenCode API returned an error: {response.text}"
-            )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to fetch models from OpenCode Zen API: {str(e)}")

@@ -149,7 +149,8 @@ async def prepare_agent_payload(
     req: PreparePayloadRequest,
     user: str = Depends(get_current_user)
 ):
-    from opencode_client import get_opencode_model, sanitize_history_roles, get_system_prompt
+    from prompt_utils import sanitize_history_roles, get_system_prompt
+    from kilo_client import get_kilo_model_dynamic
     from memory_engine import recall_user
 
     query = req.message.strip()
@@ -309,10 +310,7 @@ async def prepare_agent_payload(
 
     messages.append({"role": "user", "content": model_query})
 
-    if req.model and ("/" in req.model or "kilo" in req.model.lower()):
-        model_id = req.model.strip()
-    else:
-        model_id = get_opencode_model(req.model)
+    model_id = await get_kilo_model_dynamic(req.model)
     from agent_loop import get_variant_overrides
     from tool_schemas import TOOLS_SCHEMA
 
@@ -351,7 +349,7 @@ async def execute_agent_tools(
             client_websocket=None,
             manager_ref=manager,
             client_time=datetime.now().isoformat(),
-            model_key="deepseek-flash",
+            model_key="kilo-auto/free",
             tool_context=tool_context
         ) for tc in req.tool_calls
     ]
@@ -436,7 +434,7 @@ async def compact_session_endpoint(
     user: str = Depends(get_current_user)
 ):
     from compaction import compact_session_history
-    model_key = body.get("model", "deepseek-flash")
+    model_key = body.get("model", "kilo-auto/free")
 
     log_message(session_id, "user", "/compact")
 

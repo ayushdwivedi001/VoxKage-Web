@@ -25,6 +25,7 @@ Use these facts to guide your decisions and personalize your responses immediate
 - **Identity (creator_vision)**: To transform VoxKage into the world's most advanced OS living Agentic AI, evolving from a simple hobby project (March 2025) to a self-aware partner.
 - **Identity (gender)**: male
 - **Identity (telegram_account_name)**: Shin
+- **Identity (mext_scholarship_target)**: MEXT University Recommendation (priority-placement / Global Leader Program route) — Kumamoto University, October 2027 intake, under Prof. Igasaki Tomohiko. This is the active MEXT scholarship application I am currently pursuing.
 - **Prefers (image_ratio)**: 16:10 landscape, 1080p high-res
 - **Prefers (download_folder)**: Downloads
 - **Prefers (spotify)**: Has two named playlists: scenarios (chill/vibe), true end??? (emotional/endgame). Says play my usual songs or my music = play scenarios by default.

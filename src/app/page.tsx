@@ -8,7 +8,6 @@ import Sidebar from "@/components/Sidebar";
 
 // Extracted Components
 import LoginView from "@/components/LoginView";
-import OnboardingView from "@/components/OnboardingView";
 import RightPanel from "@/components/RightPanel";
 import ChatHeader from "@/components/ChatHeader";
 import ChatWorkspace from "@/components/ChatWorkspace";
@@ -33,9 +32,11 @@ import {
   fetchFavorites,
   saveFavorites,
   fetchSettingsProfile,
+  saveSettingsProfile,
   fetchModels,
   deleteSession,
   fetchBootPayload,
+  getToken,
 } from "@/lib/api";
 
 export default function Home() {
@@ -74,9 +75,6 @@ export default function Home() {
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchSelectedIndex, setSearchSelectedIndex] = useState(0);
-  const [openCodeApiKey, setOpenCodeApiKey] = useState("");
-  const [kiloApiKey, setKiloApiKey] = useState("");
-  const [hasLoadedKeys, setHasLoadedKeys] = useState(false);
   const [favorites, setFavorites] = useState<string[]>([]);
   const favoritesRef = useRef(favorites);
   useEffect(() => {
@@ -99,10 +97,27 @@ export default function Home() {
   const [zoomDocument, setZoomDocument] = useState<Attachment | null>(null);
 
   // Model Selector states
-  const [selectedModel, setSelectedModel] = useState("DeepSeek V4 Flash");
+  const [selectedModel, setSelectedModel] = useState("Auto Free");
   const [selectedVariant, setSelectedVariant] = useState("Max");
   const [moreModelsModalOpen, setMoreModelsModalOpen] = useState(false);
   const [modelsList, setModelsList] = useState<any[]>([]);
+
+  const normalizeSelectedModel = (modelName?: string | null): string => {
+    const clean = (modelName || "").trim();
+    if (!clean) return "Auto Free";
+    const legacy = new Set([
+      "deepseek v4 flash",
+      "deepseek-v4-flash-free",
+      "deepseek-flash",
+      "gemini 3.5 flash",
+      "gemini-3.5-flash",
+      "claude 4.6 sonnet",
+      "claude-sonnet-4",
+      "mimo 2.5 free",
+      "mimo-v2.5-free",
+    ]);
+    return legacy.has(clean.toLowerCase()) ? "Auto Free" : clean;
+  };
 
   const [draftSessionId, setDraftSessionId] = useState<string | null>(null);
 
@@ -110,7 +125,7 @@ export default function Home() {
   const { rightPanelWidth, handlePointerDown } = usePanelResizer(480);
 
   const loadInitialData = async () => {
-    const token = typeof window !== "undefined" ? localStorage.getItem("voxkage_web_token") : null;
+    const token = getToken();
     if (!token) return;
     try {
       const sess = await fetchSessions();
@@ -153,28 +168,15 @@ export default function Home() {
       }
 
       setConnectedServers(boot.mcp_connections || []);
-      setFavorites(boot.favorites || []);
+      const bootFavs: string[] = Array.isArray(boot.favorites) ? boot.favorites : [];
+      favoritesRef.current = bootFavs;
+      setFavorites(bootFavs);
 
-      
-      let initialModels = mapModelsList(boot.models || [], boot.favorites || []);
-      const { secureLoadKey } = await import("@/lib/secureStorage");
-      const email = auth.loginEmail?.trim().toLowerCase() || (typeof window !== "undefined" ? localStorage.getItem("voxkage_web_email")?.trim().toLowerCase() : null);
-      const kKey = email ? await secureLoadKey(`voxkage_${email}_kilo_api_key`) : null;
-      if (kKey) {
-        const { fetchKiloModels } = await import("@/lib/api");
-        const kiloModels = await fetchKiloModels(kKey);
-        if (kiloModels && kiloModels.length > 0) {
-          const kiloFormatted = kiloModels.map((km: any) => ({
-            name: km.name,
-            desc: km.desc,
-            api_key: km.api_key || km.name,
-            provider: "kilo",
-            isFavourite: (boot.favorites || []).includes(km.name) || (boot.favorites || []).includes(km.api_key),
-            requiresUpgrade: km.requiresUpgrade
-          }));
-          initialModels = [...initialModels, ...kiloFormatted] as any;
-        }
+      let rawModels = Array.isArray(boot.models) ? boot.models : [];
+      if (rawModels.length === 0) {
+        rawModels = await fetchModels();
       }
+      const initialModels = mapModelsList(rawModels, bootFavs);
       setModelsList(initialModels);
       if (typeof window !== "undefined") {
         try {
@@ -202,19 +204,13 @@ export default function Home() {
         setCustomProxyUrl(boot.custom_proxy_url);
       }
 
-      if (boot.selected_model && !localStorage.getItem("voxkage_selected_model")) {
-        localStorage.setItem("voxkage_selected_model", boot.selected_model);
-        setSelectedModel(boot.selected_model);
-      } else if (localStorage.getItem("voxkage_selected_model")) {
-        setSelectedModel(localStorage.getItem("voxkage_selected_model") || "DeepSeek V4 Flash");
-      }
+      const syncedModel = normalizeSelectedModel(boot.selected_model || localStorage.getItem("voxkage_selected_model"));
+      localStorage.setItem("voxkage_selected_model", syncedModel);
+      setSelectedModel(syncedModel);
 
-      if (boot.selected_variant && !localStorage.getItem("voxkage_selected_variant")) {
-        localStorage.setItem("voxkage_selected_variant", boot.selected_variant);
-        setSelectedVariant(boot.selected_variant);
-      } else if (localStorage.getItem("voxkage_selected_variant")) {
-        setSelectedVariant(localStorage.getItem("voxkage_selected_variant") || "Max");
-      }
+      const syncedVariant = boot.selected_variant || localStorage.getItem("voxkage_selected_variant") || "Max";
+      localStorage.setItem("voxkage_selected_variant", syncedVariant);
+      setSelectedVariant(syncedVariant);
 
       if (boot.build_mode && !localStorage.getItem("voxkage_build_mode")) {
         localStorage.setItem("voxkage_build_mode", boot.build_mode);
@@ -241,6 +237,11 @@ export default function Home() {
       chatSessions.setChatTitle("Greeting");
       setUserName("");
       setUserAvatarUrl("");
+      favoritesRef.current = [];
+      setFavorites([]);
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("voxkage_selected_model");
+      }
     },
   });
 
@@ -294,7 +295,7 @@ export default function Home() {
     loginEmail: auth.loginEmail,
   });
 
-  // Load settings on mount with secure encryption load & instant models cache hydration
+  // Load settings on mount & instant models cache hydration
   useEffect(() => {
     if (typeof window !== "undefined") {
       try {
@@ -314,82 +315,11 @@ export default function Home() {
       setUserName(localStorage.getItem("voxkage_user_name") || "");
       setUserAvatarUrl(localStorage.getItem("voxkage_web_avatar_url") || "");
       const savedModel = localStorage.getItem("voxkage_selected_model");
-      if (savedModel) setSelectedModel(savedModel);
+      if (savedModel) setSelectedModel(normalizeSelectedModel(savedModel));
       const savedVariant = localStorage.getItem("voxkage_selected_variant");
       if (savedVariant) setSelectedVariant(savedVariant);
     }
   }, []);
-
-  // Load settings when logged in and email is available, with migration fallback
-  useEffect(() => {
-    if (auth.isLoggedIn && auth.loginEmail) {
-      const email = auth.loginEmail.trim().toLowerCase();
-      const userOpenCodeKey = `voxkage_${email}_opencode_api_key`;
-      const userKiloKey = `voxkage_${email}_kilo_api_key`;
-
-      import("@/lib/secureStorage").then(async ({ secureLoadKey, secureSaveKey }) => {
-        let openCodeKey = await secureLoadKey(userOpenCodeKey);
-        let kiloKey = await secureLoadKey(userKiloKey);
-
-        // Migration logic for ayushdwivedi2049@gmail.com
-        if (!openCodeKey) {
-          const oldOpenCodeKey = await secureLoadKey("voxkage_opencode_api_key");
-          if (oldOpenCodeKey && email === "ayushdwivedi2049@gmail.com") {
-            openCodeKey = oldOpenCodeKey;
-            await secureSaveKey(userOpenCodeKey, oldOpenCodeKey);
-          }
-        }
-        if (!kiloKey) {
-          const oldKiloKey = await secureLoadKey("voxkage_kilo_api_key");
-          if (oldKiloKey && email === "ayushdwivedi2049@gmail.com") {
-            kiloKey = oldKiloKey;
-            await secureSaveKey(userKiloKey, oldKiloKey);
-          }
-        }
-
-        setOpenCodeApiKey(openCodeKey);
-        setKiloApiKey(kiloKey);
-        setHasLoadedKeys(true);
-      });
-    } else {
-      setOpenCodeApiKey("");
-      setKiloApiKey("");
-      setHasLoadedKeys(false);
-    }
-  }, [auth.isLoggedIn, auth.loginEmail]);
-
-  // Dynamically load Kilo Code models when kiloApiKey updates
-  useEffect(() => {
-    const token = typeof window !== "undefined" ? localStorage.getItem("voxkage_web_token") : null;
-    if (!kiloApiKey || !token) return;
-    import("@/lib/api").then(({ fetchKiloModels }) => {
-      fetchKiloModels(kiloApiKey).then((kiloModels) => {
-        if (kiloModels && kiloModels.length > 0) {
-          setModelsList((prev) => {
-            const nonKilo = prev.filter((m) => m.provider !== "kilo");
-            const kiloFormatted = kiloModels.map((km: any) => {
-              const kmKey = km.api_key || km.name;
-              return {
-                name: km.name,
-                desc: km.desc,
-                api_key: kmKey,
-                provider: "kilo",
-                isFavourite: favoritesRef.current.includes(km.name) || favoritesRef.current.includes(kmKey),
-                requiresUpgrade: km.requiresUpgrade,
-              };
-            });
-            const updated = [...nonKilo, ...kiloFormatted];
-            if (typeof window !== "undefined") {
-              try {
-                localStorage.setItem("voxkage_cached_models", JSON.stringify(updated));
-              } catch (e) {}
-            }
-            return updated;
-          });
-        }
-      });
-    });
-  }, [kiloApiKey]);
 
   // Load session from URL or user-specific last active cache on login
   useEffect(() => {
@@ -507,16 +437,21 @@ export default function Home() {
     }
   };
 
-  const handleToggleFavourite = async (modelName: string) => {
-    let apiName = modelName;
-    if (modelName === "DeepSeek V4 Flash") apiName = "deepseek-v4-flash-free";
-    else if (modelName === "Gemini 3.5 Flash") apiName = "gemini-3.5-flash";
-    else if (modelName === "Claude 4.6 Sonnet") apiName = "claude-sonnet-4";
-    else if (modelName === "Mimo 2.5 Free") apiName = "mimo-v2.5-free";
-
-    const updated = modelsList.map((model) =>
-      model.name === modelName ? { ...model, isFavourite: !model.isFavourite } : model
+  const handleSelectModel = (modelName: string) => {
+    setSelectedModel(modelName);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("voxkage_selected_model", modelName);
+    }
+    saveSettingsProfile({ selected_model: modelName }).catch((err) =>
+      console.error("Failed to sync selected model:", err)
     );
+  };
+
+  const handleToggleFavourite = async (modelKeyOrName: string) => {
+    const updated = modelsList.map((model) => {
+      const matches = model.api_key === modelKeyOrName || model.name === modelKeyOrName;
+      return matches ? { ...model, isFavourite: !model.isFavourite } : model;
+    });
     setModelsList(updated);
     if (typeof window !== "undefined") {
       try {
@@ -524,7 +459,10 @@ export default function Home() {
       } catch (e) {}
     }
 
-    const favs = updated.filter((m) => m.isFavourite).map((m) => m.api_key);
+    const favs = Array.from(
+      new Set(updated.filter((m) => m.isFavourite).map((m) => m.api_key || m.name))
+    );
+    favoritesRef.current = favs;
     setFavorites(favs);
     try {
       await saveFavorites(favs);
@@ -614,29 +552,6 @@ export default function Home() {
     );
   }
 
-  // Prevent flash of onboarding screen while loading keys
-  if (auth.isLoggedIn && !hasLoadedKeys) {
-    return (
-      <div className="relative flex min-h-screen w-full items-center justify-center bg-[#05050a] [.light_&]:bg-[#DBDAD4]">
-      </div>
-    );
-  }
-
-  // Check if user is onboarded (has at least one API key configured)
-  const isUserOnboarded = !!openCodeApiKey || !!kiloApiKey;
-  if (!isUserOnboarded) {
-    return (
-      <OnboardingView
-        userEmail={auth.loginEmail}
-        onComplete={(openCodeKey, kiloKey) => {
-          if (openCodeKey) setOpenCodeApiKey(openCodeKey);
-          if (kiloKey) setKiloApiKey(kiloKey);
-        }}
-        onLogout={auth.handleLogout}
-      />
-    );
-  }
-
   // Merge Word artifacts (real doc_state from MCP tool calls) into session artifacts
   const codeSessionFiles = computeSessionFiles(chatSessions.messages);
   const wordFiles = Array.from((agentCompletion.wordArtifacts || new Map()).entries()).map(([name, content]) => ({
@@ -712,15 +627,6 @@ export default function Home() {
         }}
         onDeleteSession={chatSessions.handleDeleteSession}
         onOpenSettings={() => {
-          const email = auth.loginEmail.trim().toLowerCase();
-          import("@/lib/secureStorage").then(({ secureLoadKey }) => {
-            secureLoadKey(`voxkage_${email}_opencode_api_key`).then((key) => {
-              setOpenCodeApiKey(key);
-            });
-            secureLoadKey(`voxkage_${email}_kilo_api_key`).then((key) => {
-              setKiloApiKey(key);
-            });
-          });
           const savedProxy = localStorage.getItem("voxkage_custom_proxy_url");
           if (savedProxy) {
             setCustomProxyUrl(savedProxy);
@@ -878,7 +784,7 @@ export default function Home() {
         moreModelsModalOpen={moreModelsModalOpen}
         setMoreModelsModalOpen={setMoreModelsModalOpen}
         selectedModel={selectedModel}
-        setSelectedModel={setSelectedModel}
+        setSelectedModel={handleSelectModel}
         modelsList={modelsList}
         handleToggleFavourite={handleToggleFavourite}
         renameSessionId={renameSessionId}
@@ -893,10 +799,6 @@ export default function Home() {
         userName={userName}
         setUserName={setUserName}
         userAvatarUrl={userAvatarUrl}
-        openCodeApiKey={openCodeApiKey}
-        setOpenCodeApiKey={setOpenCodeApiKey}
-        kiloApiKey={kiloApiKey}
-        setKiloApiKey={setKiloApiKey}
         customProxyUrl={customProxyUrl}
         setCustomProxyUrl={setCustomProxyUrl}
         handleLogout={auth.handleLogout}

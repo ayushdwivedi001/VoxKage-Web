@@ -13,7 +13,6 @@ router = APIRouter(tags=["websockets"])
 
 
 async def chat_ws_reader(websocket: WebSocket, receive_queue: asyncio.Queue):
-    from opencode_proxy import PROXY_REQUESTS
     try:
         while True:
             data = await websocket.receive_text()
@@ -21,18 +20,6 @@ async def chat_ws_reader(websocket: WebSocket, receive_queue: asyncio.Queue):
                 payload_data = json.loads(data)
                 msg_type = payload_data.get("type")
                 if msg_type == "pong":
-                    continue
-                if msg_type in ("proxy_completion_chunk", "proxy_completion_done", "proxy_completion_error"):
-                    request_id = payload_data.get("request_id")
-                    if request_id and request_id in PROXY_REQUESTS:
-                        status_val = "chunk"
-                        if msg_type == "proxy_completion_done":
-                            status_val = "done"
-                        elif msg_type == "proxy_completion_error":
-                            status_val = "error"
-
-                        payload_data["status"] = status_val
-                        await PROXY_REQUESTS[request_id].put(payload_data)
                     continue
             except Exception:
                 pass
@@ -79,7 +66,7 @@ async def websocket_chat_endpoint(websocket: WebSocket, session_id: str, token: 
 
             payload_data = json.loads(data)
             query = payload_data.get("message", "").strip()
-            model_key = payload_data.get("model", "deepseek-flash")
+            model_key = payload_data.get("model", "kilo-auto/free")
             client_time = payload_data.get("client_time", None)
             variant = payload_data.get("variant", "High")
 
@@ -272,19 +259,6 @@ async def websocket_laptop_endpoint(websocket: WebSocket, token: str = Query(...
 
                 msg_type = payload_data.get("type")
                 if msg_type == "pong":
-                    continue
-                if msg_type in ("proxy_completion_chunk", "proxy_completion_done", "proxy_completion_error"):
-                    from opencode_proxy import PROXY_REQUESTS
-                    request_id = payload_data.get("request_id")
-                    if request_id and request_id in PROXY_REQUESTS:
-                        status_val = "chunk"
-                        if msg_type == "proxy_completion_done":
-                            status_val = "done"
-                        elif msg_type == "proxy_completion_error":
-                            status_val = "error"
-
-                        payload_data["status"] = status_val
-                        await PROXY_REQUESTS[request_id].put(payload_data)
                     continue
 
                 if payload_data.get("type") == "tool_execution_result":

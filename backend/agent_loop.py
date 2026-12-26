@@ -6,8 +6,9 @@ import uuid
 from datetime import datetime
 from typing import AsyncGenerator
 
-from opencode_client import get_opencode_model, sanitize_history_roles, get_system_prompt
-from opencode_proxy import query_opencode_proxy
+from prompt_utils import sanitize_history_roles, get_system_prompt
+from kilo_client import get_kilo_model_dynamic, stream_kilo_ai, DEFAULT_KILO_FALLBACK_MODEL
+from database import get_system_kilo_api_key
 from websearch_engine import web_search, web_fetch, web_search_deep, web_search_parallel, web_fetch_parallel
 from rag_engine import query_rag_vector, query_scoped_rag_vector, list_rag_documents, delete_rag_document
 from image_engine import fetch_verified_images
@@ -1186,14 +1187,14 @@ async def run_agentic_loop(
     prompt: str,
     user_id: str,
     session_id: str,
-    model_key: str = "deepseek-flash",
+    model_key: str = DEFAULT_KILO_FALLBACK_MODEL,
     history: list = None,
     manager_ref = None,
     client_time: str = None,
     client_websocket = None,
     variant: str = "High"
 ) -> AsyncGenerator[str, None]:
-    api_key = os.getenv("OPENCODE_API_KEY")
+    api_key = get_system_kilo_api_key()
     async def send_to_client(payload_dict):
         if client_websocket:
             try:
@@ -1222,10 +1223,10 @@ async def run_agentic_loop(
     }
     
     if not api_key:
-        yield json.dumps({"type": "error", "content": "OPENCODE_API_KEY not configured on backend."})
+        yield json.dumps({"type": "error", "content": "KILO_API_KEY not configured on backend."})
         return
 
-    model_id = get_opencode_model(model_key)
+    model_id = await get_kilo_model_dynamic(model_key, api_key=api_key)
     
     # Load SOUL Memories
     soul_context = recall_user(user_id, "")
@@ -1394,12 +1395,10 @@ async def run_agentic_loop(
             assistant_text = ""
             raw_assistant_text = ""
 
-            # Run stream
-            async for delta in query_opencode_proxy(
+            # Run stream directly via Kilo AI Gateway
+            async for delta in stream_kilo_ai(
                 payload=payload,
-                manager_ref=manager_ref,
-                user_id=user_id,
-                client_websocket=client_websocket
+                kilo_api_key=api_key
             ):
                 if isinstance(delta, dict) and isinstance(delta.get("content"), str) and delta.get("content").startswith("Error:"):
                     yield json.dumps({"type": "error", "content": delta.get("content")})
@@ -1531,11 +1530,9 @@ async def run_agentic_loop(
             payload.update(get_variant_overrides(variant))
             
             assistant_text = ""
-            async for delta in query_opencode_proxy(
+            async for delta in stream_kilo_ai(
                 payload=payload,
-                manager_ref=manager_ref,
-                user_id=user_id,
-                client_websocket=client_websocket
+                kilo_api_key=api_key
             ):
                 if isinstance(delta, dict) and isinstance(delta.get("content"), str) and delta.get("content").startswith("Error:"):
                     yield json.dumps({"type": "error", "content": delta.get("content")})

@@ -33,10 +33,6 @@ interface OverlayManagerProps {
   userName: string;
   setUserName: (val: string) => void;
   userAvatarUrl?: string;
-  openCodeApiKey: string;
-  setOpenCodeApiKey: (val: string) => void;
-  kiloApiKey: string;
-  setKiloApiKey: (val: string) => void;
   customProxyUrl: string;
   setCustomProxyUrl: (val: string) => void;
   handleLogout: () => void;
@@ -83,10 +79,6 @@ export default function OverlayManager({
   userName,
   setUserName,
   userAvatarUrl,
-  openCodeApiKey,
-  setOpenCodeApiKey,
-  kiloApiKey,
-  setKiloApiKey,
   customProxyUrl,
   setCustomProxyUrl,
   handleLogout,
@@ -128,7 +120,6 @@ export default function OverlayManager({
         <MoreModelsModal
           selectedModel={selectedModel}
           modelsList={modelsList}
-          hasKiloProvider={!!kiloApiKey}
           onSelectModel={setSelectedModel}
           onToggleFavourite={handleToggleFavourite}
           onClose={() => setMoreModelsModalOpen(false)}
@@ -171,32 +162,14 @@ export default function OverlayManager({
 
       {showSettingsModal && (
         <SettingsModal
-          openCodeApiKey={openCodeApiKey}
-          setOpenCodeApiKey={setOpenCodeApiKey}
-          kiloApiKey={kiloApiKey}
-          setKiloApiKey={setKiloApiKey}
           customProxyUrl={customProxyUrl}
           setCustomProxyUrl={setCustomProxyUrl}
           loginEmail={loginEmail}
           onClose={() => {
-            const email = loginEmail.trim().toLowerCase();
-            import("@/lib/secureStorage").then(({ secureLoadKey }) => {
-              secureLoadKey(`voxkage_${email}_opencode_api_key`).then((key) => {
-                setOpenCodeApiKey(key);
-              });
-              secureLoadKey(`voxkage_${email}_kilo_api_key`).then((key) => {
-                setKiloApiKey(key);
-              });
-            });
             setCustomProxyUrl(localStorage.getItem("voxkage_custom_proxy_url") || "");
             setShowSettingsModal(false);
           }}
           onSave={() => {
-            const email = loginEmail.trim().toLowerCase();
-            import("@/lib/secureStorage").then(({ secureSaveKey }) => {
-              secureSaveKey(`voxkage_${email}_opencode_api_key`, openCodeApiKey.trim());
-              secureSaveKey(`voxkage_${email}_kilo_api_key`, kiloApiKey.trim());
-            });
             localStorage.setItem("voxkage_custom_proxy_url", customProxyUrl.trim());
             import("@/lib/api").then(({ saveSettingsProfile }) => {
               saveSettingsProfile({ custom_proxy_url: customProxyUrl.trim() }).catch((err) => {

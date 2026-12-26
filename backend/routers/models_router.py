@@ -1,46 +1,42 @@
 import httpx
 import asyncio
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Header
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
 from auth import get_current_user
-from opencode_client import list_opencode_models
-from kilo_client import fetch_kilo_models
+from database import get_system_kilo_api_key
+from kilo_client import fetch_kilo_models, get_kilo_model_dynamic, KILO_API_GATEWAY_URL
 
 router = APIRouter(tags=["models"])
 
 
 @router.get("/models")
-def get_models(user: str = Depends(get_current_user)):
-    return list_opencode_models()
+async def get_models(user: str = Depends(get_current_user)):
+    return await fetch_kilo_models(get_system_kilo_api_key())
 
 
 @router.get("/models/kilo")
 async def get_kilo_models_endpoint(kilo_api_key: str = Query(None), user: str = Depends(get_current_user)):
-    if not kilo_api_key:
-        return []
-    return await fetch_kilo_models(kilo_api_key)
+    return await fetch_kilo_models(kilo_api_key or get_system_kilo_api_key())
 
 
 @router.post("/completions/proxy")
 async def completions_proxy(
     body: dict,
-    authorization: Optional[str] = Header(None)
+    user: str = Depends(get_current_user)
 ):
-    if not authorization:
-        raise HTTPException(status_code=400, detail="Missing Authorization header")
+    kilo_api_key = get_system_kilo_api_key()
+    if not kilo_api_key:
+        raise HTTPException(status_code=500, detail="Kilo API key is not configured.")
 
-    is_kilo = False
     model_str = body.get("model", "")
-    auth_lower = (authorization or "").lower()
-    if "/" in model_str or "kilo" in model_str.lower() or auth_lower.startswith("bearer kilo_") or auth_lower.startswith("bearer kl-"):
-        is_kilo = True
+    resolved_model = await get_kilo_model_dynamic(model_str, api_key=kilo_api_key)
+    forward_body = {**body, "model": resolved_model}
 
     async def stream_generator():
         async with httpx.AsyncClient() as client:
             try:
-                url = "https://api.kilo.ai/api/gateway/chat/completions" if is_kilo else "https://opencode.ai/zen/v1/chat/completions"
+                url = f"{KILO_API_GATEWAY_URL}/chat/completions"
 
                 last_err = ""
                 for attempt in range(3):
@@ -50,9 +46,9 @@ async def completions_proxy(
                             url,
                             headers={
                                 "Content-Type": "application/json",
-                                "Authorization": authorization
+                                "Authorization": f"Bearer {kilo_api_key}"
                             },
-                            json=body,
+                            json=forward_body,
                             timeout=60.0
                         ) as response:
                             if response.status_code == 200:

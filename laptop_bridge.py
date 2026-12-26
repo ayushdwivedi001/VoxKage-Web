@@ -47,101 +47,6 @@ def get_jwt_token(backend_url):
             return f"mock-{master_key}"
         raise e
 
-async def handle_proxy_completion(websocket, data):
-    request_id = data.get("request_id")
-    payload = data.get("payload", {})
-    api_key = payload.get("api_key") or os.getenv("OPENCODE_API_KEY")
-    model = payload.get("model")
-    
-    # Map human-readable model keys to OpenCode API model strings on client-side as fallback
-    MODEL_MAP = {
-        "deepseek-flash": "deepseek-v4-flash-free",
-        "gemini-flash": "gemini-2.5-flash",
-        "claude-sonnet": "claude-3.5-sonnet",
-    }
-    if model in MODEL_MAP:
-        model = MODEL_MAP[model]
-        
-    messages = payload.get("messages")
-    tools = payload.get("tools")
-    tool_choice = payload.get("tool_choice")
-    temperature = payload.get("temperature", 0.7)
-    
-    print(f"[*] Received proxy completions request {request_id} for model '{model}'...")
-    
-    if not api_key:
-        print("[-] Error: OPENCODE_API_KEY is not defined in backend/.env")
-        await websocket.send(json.dumps({
-            "type": "proxy_completion_error",
-            "request_id": request_id,
-            "error": "OPENCODE_API_KEY is missing on laptop client."
-        }))
-        return
-
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}"
-    }
-    req_body = {
-        "model": model,
-        "messages": messages,
-        "temperature": temperature,
-        "stream": True
-    }
-    if tools:
-        req_body["tools"] = tools
-    if tool_choice:
-        req_body["tool_choice"] = tool_choice
-        
-    try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            async with client.stream(
-                "POST", 
-                "https://opencode.ai/zen/v1/chat/completions", 
-                headers=headers, 
-                json=req_body
-            ) as response:
-                if response.status_code != 200:
-                    text = await response.aread()
-                    raise Exception(f"HTTP {response.status_code}: {text.decode('utf-8')}")
-                
-                async for line in response.aiter_lines():
-                    # Strip "data: " prefix and handle clean SSE lines
-                    clean_line = line.strip()
-                    if clean_line.startswith("data:"):
-                        clean_line = clean_line[5:].strip()
-                    if not clean_line:
-                        continue
-                    if clean_line == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(clean_line)
-                        delta = chunk.get("choices", [{}])[0].get("delta", {})
-                        if delta:
-                            await websocket.send(json.dumps({
-                                "type": "proxy_completion_chunk",
-                                "request_id": request_id,
-                                "delta": delta
-                            }))
-                    except Exception:
-                        pass
-                        
-        await websocket.send(json.dumps({
-            "type": "proxy_completion_done",
-            "request_id": request_id
-        }))
-        print(f"[+] Proxy request {request_id} finished streaming successfully.")
-    except Exception as e:
-        print(f"[-] Proxy request {request_id} failed: {e}")
-        try:
-            await websocket.send(json.dumps({
-                "type": "proxy_completion_error",
-                "request_id": request_id,
-                "error": str(e)
-            }))
-        except Exception:
-            pass
-
 async def handle_execute_command(websocket, cmd):
     print(f"[*] Executing system command on laptop: {cmd}")
     try:
@@ -248,9 +153,7 @@ async def bridge_loop(ws_url, backend_url):
                         continue
                     action = data.get("action")
                     
-                    if msg_type == "proxy_completion_request":
-                        asyncio.create_task(handle_proxy_completion(websocket, data))
-                    elif action == "execute":
+                    if action == "execute":
                         cmd = data.get("command")
                         asyncio.create_task(handle_execute_command(websocket, cmd))
                     elif action == "execute_tool":

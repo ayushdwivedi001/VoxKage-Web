@@ -116,23 +116,16 @@ def chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> list:
     return chunks
 
 async def extract_text_from_image(file_path: str, model: str = None) -> str:
-    target_model = model or "mimo-v2.5-free"
-    
-    # Determine if model is Kilo Code gateway or OpenCode
-    is_kilo = "/" in target_model or "kilo" in target_model.lower() or "stepfun" in target_model.lower() or "openrouter" in target_model.lower()
-    
-    if is_kilo:
-        api_key = os.getenv("KILO_API_KEY") or os.getenv("OPENCODE_API_KEY")
-        url = "https://api.kilo.ai/api/gateway/chat/completions"
-        model_id = target_model
-    else:
-        api_key = os.getenv("OPENCODE_API_KEY") or os.getenv("KILO_API_KEY")
-        url = "https://opencode.ai/zen/v1/chat/completions"
-        from opencode_client import get_opencode_model
-        model_id = get_opencode_model(target_model)
+    from database import get_system_kilo_api_key
+    from kilo_client import get_kilo_model_dynamic, DEFAULT_KILO_VISION_FALLBACK_MODEL, DEFAULT_KILO_FALLBACK_MODEL, KILO_API_GATEWAY_URL
 
+    api_key = get_system_kilo_api_key()
     if not api_key:
-        raise HTTPException(status_code=500, detail="Vision API key not configured on backend.")
+        raise HTTPException(status_code=500, detail="Vision API key (KILO_API_KEY) not configured on backend.")
+
+    target_model = model or DEFAULT_KILO_VISION_FALLBACK_MODEL
+    url = f"{KILO_API_GATEWAY_URL}/chat/completions"
+    model_id = await get_kilo_model_dynamic(target_model, api_key=api_key)
         
     try:
         from io import BytesIO
@@ -189,12 +182,12 @@ async def extract_text_from_image(file_path: str, model: str = None) -> str:
                 description = res_data["choices"][0]["message"]["content"]
                 return f"[Visual Image Content & Analysis: {os.path.basename(file_path)}]\n{description}"
             else:
-                # If selected model failed or doesn't support vision, fallback to stepfun/step-3.7-flash:free on Kilo or mimo-v2.5-free on OpenCode
-                fallback_kilo_key = os.getenv("KILO_API_KEY")
-                if fallback_kilo_key and url != "https://api.kilo.ai/api/gateway/chat/completions":
-                    fb_payload = {**payload, "model": "stepfun/step-3.7-flash:free"}
-                    fb_headers = {"Authorization": f"Bearer {fallback_kilo_key}", "Content-Type": "application/json"}
-                    fb_resp = await client.post("https://api.kilo.ai/api/gateway/chat/completions", headers=fb_headers, json=fb_payload)
+                # If selected model failed or doesn't support vision, fallback to Kilo free vision/auto models
+                for fb_model in (DEFAULT_KILO_VISION_FALLBACK_MODEL, DEFAULT_KILO_FALLBACK_MODEL):
+                    if fb_model == model_id:
+                        continue
+                    fb_payload = {**payload, "model": fb_model}
+                    fb_resp = await client.post(url, headers=headers, json=fb_payload)
                     if fb_resp.status_code == 200:
                         fb_data = fb_resp.json()
                         description = fb_data["choices"][0]["message"]["content"]

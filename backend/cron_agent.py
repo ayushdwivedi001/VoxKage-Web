@@ -1,28 +1,28 @@
-import os
 import json
 import asyncio
 import httpx
 from datetime import datetime
 
-from opencode_client import get_opencode_model, get_system_prompt
+from prompt_utils import get_system_prompt
+from kilo_client import get_kilo_model_dynamic, DEFAULT_KILO_FALLBACK_MODEL, KILO_API_GATEWAY_URL
 from memory_engine import recall_user
-from database import get_user_settings_profile
+from database import get_user_settings_profile, get_system_kilo_api_key
 from tool_schemas import TOOLS_SCHEMA
 from agent_loop import execute_tool_call_v2, get_variant_overrides
+
 
 async def run_cron_agent_loop(
     user_id: str,
     schedule_name: str,
     instruction: str,
-    model_key: str = "deepseek-flash",
+    model_key: str = DEFAULT_KILO_FALLBACK_MODEL,
     variant: str = "Max",
     timeout: float = 600.0
 ) -> str:
     """
     Spawns an isolated background subagent for a scheduled cron job.
-    Dynamically routes completions to Kilo AI Gateway or OpenCode Zen API
-    based on user settings & selected model, with automatic fallback to Kilo Code Gateway
-    and exponential backoff on HTTP 429 / connection rate limit errors.
+    Prioritizes the user's selected Kilo Code model first (including free models)
+    and only falls back to kilo-auto/free if the chosen model fails.
     """
     print(f"[*] [CronTaskAgent: {schedule_name}] Starting background execution (Model: {model_key}, Variant: {variant}) for user {user_id}...")
 
@@ -30,15 +30,17 @@ async def run_cron_agent_loop(
     soul_context = recall_user(user_id, "")
     current_time_str = datetime.now().strftime("%A, %B %d, %Y, %I:%M:%S %p")
 
-    # 2. Inspect user settings profile and API keys
+    # 2. Inspect user settings profile and locked Kilo API key
     profile = {}
     try:
         profile = get_user_settings_profile(user_id) or {}
     except Exception as pe:
         print(f"[-] [CronTaskAgent: {schedule_name}] Profile lookup notice: {pe}")
 
-    kilo_key = os.getenv("KILO_API_KEY", "").strip() or str(profile.get("kilo_api_key") or profile.get("kiloApiKey") or "").strip()
-    opencode_key = os.getenv("OPENCODE_API_KEY", "").strip() or str(profile.get("opencode_api_key") or profile.get("openCodeApiKey") or "").strip()
+    kilo_key = get_system_kilo_api_key()
+    if not kilo_key:
+        print(f"[-] [CronTaskAgent: {schedule_name}] Error: KILO_API_KEY is not configured in Supabase or environment.")
+        return "Error: KILO_API_KEY is not configured for background execution."
 
     # 3. Inspect connected MCP servers for this user
     mcp_info = ""
@@ -89,19 +91,11 @@ async def run_cron_agent_loop(
     all_tools = TOOLS_SCHEMA + mcp_tools
     variant_params = get_variant_overrides(variant)
 
+    primary_model_id = await get_kilo_model_dynamic(model_key, kilo_key)
+
     max_loops = 15
     loop_count = 0
     final_report = ""
-
-    # Determine if primary model is a Kilo AI model
-    is_kilo_model = (
-        "/" in model_key
-        or "kilo" in model_key.lower()
-        or "gemini" in model_key.lower()
-        or "claude" in model_key.lower()
-        or "mimo" in model_key.lower()
-        or (kilo_key and not opencode_key)
-    )
 
     while loop_count < max_loops:
         loop_count += 1
@@ -118,39 +112,22 @@ async def run_cron_agent_loop(
         current_content = ""
         current_tool_calls = []
 
-        # Construct execution strategy candidates in priority order:
-        strategies = []
-
-        if is_kilo_model and kilo_key:
-            from kilo_client import get_kilo_model_dynamic
-            kilo_model_id = await get_kilo_model_dynamic(model_key, kilo_key)
-            strategies.append({
-                "name": "Kilo AI Gateway (Primary)",
-                "url": "https://api.kilo.ai/api/gateway/chat/completions",
+        # Prioritize user's chosen model first; fall back to kilo-auto/free only if it fails
+        strategies = [
+            {
+                "name": f"Kilo AI Gateway (Selected: {primary_model_id})",
+                "url": f"{KILO_API_GATEWAY_URL}/chat/completions",
                 "headers": {"Content-Type": "application/json", "Authorization": f"Bearer {kilo_key}"},
-                "model": kilo_model_id
-            })
-
-        if opencode_key:
+                "model": primary_model_id
+            }
+        ]
+        if primary_model_id != DEFAULT_KILO_FALLBACK_MODEL:
             strategies.append({
-                "name": "OpenCode Zen API",
-                "url": "https://opencode.ai/zen/v1/chat/completions",
-                "headers": {"Content-Type": "application/json", "Authorization": f"Bearer {opencode_key}"},
-                "model": get_opencode_model(model_key)
-            })
-
-        if kilo_key:
-            # Fallback strategy using Kilo Code Gateway with high-availability free model
-            strategies.append({
-                "name": "Kilo Code Gateway (Fallback)",
-                "url": "https://api.kilo.ai/api/gateway/chat/completions",
+                "name": f"Kilo AI Gateway (Fallback: {DEFAULT_KILO_FALLBACK_MODEL})",
+                "url": f"{KILO_API_GATEWAY_URL}/chat/completions",
                 "headers": {"Content-Type": "application/json", "Authorization": f"Bearer {kilo_key}"},
-                "model": "stepfun/step-3.7-flash:free"
+                "model": DEFAULT_KILO_FALLBACK_MODEL
             })
-
-        if not strategies:
-            print(f"[-] [CronTaskAgent: {schedule_name}] Error: No valid API keys found (neither KILO_API_KEY nor OPENCODE_API_KEY configured).")
-            return "Error: No valid API keys configured for background execution."
 
         stream_success = False
         last_fetch_err = ""
@@ -164,7 +141,6 @@ async def run_cron_agent_loop(
             body = dict(body_base)
             body["model"] = strat_model
 
-            # Attempt querying target strategy with retries on 429
             for attempt in range(3):
                 try:
                     async with httpx.AsyncClient(http2=False, timeout=timeout) as client:
@@ -172,13 +148,14 @@ async def run_cron_agent_loop(
                             if response.status_code == 429:
                                 err_bytes = await response.aread()
                                 wait_time = (attempt + 1) * 3
-                                print(f"[-] [CronTaskAgent: {schedule_name}] {strat_name} ({strat_url}) returned HTTP 429 Rate Limit: {err_bytes.decode('utf-8', errors='ignore')}. Retrying in {wait_time}s...")
+                                print(f"[-] [CronTaskAgent: {schedule_name}] {strat_name} returned HTTP 429 Rate Limit: {err_bytes.decode('utf-8', errors='ignore')}. Retrying in {wait_time}s...")
                                 await asyncio.sleep(wait_time)
                                 continue
 
                             if response.status_code != 200:
                                 err_bytes = await response.aread()
-                                print(f"[-] [CronTaskAgent: {schedule_name}] {strat_name} ({strat_url}) returned HTTP {response.status_code}: {err_bytes.decode('utf-8', errors='ignore')}")
+                                last_fetch_err = f"HTTP {response.status_code}: {err_bytes.decode('utf-8', errors='ignore')}"
+                                print(f"[-] [CronTaskAgent: {schedule_name}] {strat_name} returned HTTP {response.status_code}: {last_fetch_err}")
                                 break
 
                             async for line in response.aiter_lines():
@@ -227,7 +204,7 @@ async def run_cron_agent_loop(
 
                 except Exception as fetch_err:
                     last_fetch_err = str(fetch_err)
-                    print(f"[-] [CronTaskAgent: {schedule_name}] Strategy {strat_name} ({strat_url}) attempt {attempt+1} failed: {fetch_err}")
+                    print(f"[-] [CronTaskAgent: {schedule_name}] Strategy {strat_name} attempt {attempt+1} failed: {fetch_err}")
                     await asyncio.sleep(2)
                     continue
 
@@ -282,9 +259,7 @@ async def run_cron_agent_loop(
                     "content": out
                 })
         else:
-            # Agent completed turns
             break
 
     print(f"[+] [CronTaskAgent: {schedule_name}] Task execution completed successfully.")
     return final_report or "No report could be compiled by the background agent."
-

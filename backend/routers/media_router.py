@@ -24,7 +24,7 @@ async def search_images_related_endpoint(
     image_url: str = "",
     initial_query: str = "",
     model: Optional[str] = None,
-    provider: Optional[str] = "opencode",
+    provider: Optional[str] = "kilo",
     limit: int = 24
 ):
     return await search_related_pinterest_pins(
@@ -33,8 +33,8 @@ async def search_images_related_endpoint(
         initial_query=initial_query,
         image_title=title,
         image_url=image_url,
-        selected_model=model or "DeepSeek V4 Flash",
-        provider=provider or "opencode",
+        selected_model=model or "kilo-auto/free",
+        provider=provider or "kilo",
         limit=limit
     )
 
@@ -47,7 +47,7 @@ async def search_pinterest_related_endpoint(
     image_title: str = "",
     image_url: str = "",
     model: Optional[str] = None,
-    provider: Optional[str] = "opencode",
+    provider: Optional[str] = "kilo",
     limit: int = 24
 ):
     return await search_related_pinterest_pins(
@@ -56,8 +56,8 @@ async def search_pinterest_related_endpoint(
         initial_query=initial_query,
         image_title=image_title,
         image_url=image_url,
-        selected_model=model or "DeepSeek V4 Flash",
-        provider=provider or "opencode",
+        selected_model=model or "kilo-auto/free",
+        provider=provider or "kilo",
         limit=limit
     )
 

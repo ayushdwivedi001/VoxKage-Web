@@ -4,10 +4,11 @@ from fastapi import APIRouter, Depends
 from auth import get_current_user
 from database import (
     get_user_favorites, save_user_favorites,
-    get_user_settings_profile, save_user_settings_profile
+    get_user_settings_profile, save_user_settings_profile,
+    get_system_kilo_api_key
 )
 from memory_engine import recall_user
-from opencode_client import list_opencode_models
+from kilo_client import fetch_kilo_models, is_legacy_opencode_model
 from tool_schemas import TOOLS_SCHEMA
 from models_schemas import SaveFavoritesRequest, SaveSettingsProfileRequest
 
@@ -67,13 +68,17 @@ async def get_boot_payload(user: str = Depends(get_current_user)):
                     }
                 })
 
-    models = list_opencode_models()
+    models = await fetch_kilo_models(get_system_kilo_api_key())
+
+    raw_selected_model = profile.get("selected_model") or profile.get("selectedModel") or "Auto Free"
+    if is_legacy_opencode_model(raw_selected_model):
+        raw_selected_model = "Auto Free"
 
     return {
         "user_name": profile.get("userName") or profile.get("user_name") or "",
         "avatar_url": profile.get("avatar_url") or profile.get("avatarUrl") or "",
         "custom_proxy_url": profile.get("custom_proxy_url") or profile.get("customProxyUrl") or "",
-        "selected_model": profile.get("selected_model") or profile.get("selectedModel") or "DeepSeek V4 Flash",
+        "selected_model": raw_selected_model,
         "selected_variant": profile.get("selected_variant") or profile.get("selectedVariant") or "Max",
         "build_mode": profile.get("build_mode") or profile.get("buildMode") or "Work",
         "theme_mode": profile.get("theme_mode") or "",

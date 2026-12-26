@@ -362,7 +362,7 @@ export default function PromptInput({
       localStorage.setItem("voxkage_selected_model", modelName);
     }
     try {
-      const token = localStorage.getItem("voxkage_jwt_token");
+      const token = getToken();
       const apiBase = BACKEND_URL;
       if (token) {
         fetch(`${apiBase}/user/settings-profile`, {
@@ -387,7 +387,7 @@ export default function PromptInput({
       localStorage.setItem("voxkage_selected_variant", variantName);
     }
     try {
-      const token = localStorage.getItem("voxkage_jwt_token");
+      const token = getToken();
       const apiBase = BACKEND_URL;
       if (token) {
         fetch(`${apiBase}/user/settings-profile`, {

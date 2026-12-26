@@ -62,7 +62,7 @@ export default function ImageWidget({ query, isExpanded = false }: ImageWidgetPr
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const modalScrollRef = useRef<HTMLDivElement>(null);
 
-  // Read user's active selected model & explicit provider ("kilo" vs "opencode") dynamically
+  // Read user's active selected model dynamically (Kilo Code)
   const getSelectedModelInfo = (): { model: string; provider: string } => {
     if (typeof window !== "undefined") {
       try {
@@ -70,7 +70,7 @@ export default function ImageWidget({ query, isExpanded = false }: ImageWidgetPr
         const directModel = localStorage.getItem("selected_model") || localStorage.getItem("selectedModel");
         const profileStr = localStorage.getItem("vk_user_settings_profile");
 
-        let activeModelName = "DeepSeek V4 Flash";
+        let activeModelName = "Auto Free";
         if (voxkageModel && voxkageModel.trim()) {
           activeModelName = voxkageModel.trim();
         } else if (directModel && directModel.trim()) {
@@ -81,16 +81,7 @@ export default function ImageWidget({ query, isExpanded = false }: ImageWidgetPr
           if (pModel && pModel.trim()) activeModelName = pModel.trim();
         }
 
-        // Check explicit provider stored in settings profile
-        let provider = "opencode";
-        if (profileStr) {
-          try {
-            const parsed = JSON.parse(profileStr);
-            if (parsed.selected_provider || parsed.selectedProvider) {
-              provider = parsed.selected_provider || parsed.selectedProvider;
-            }
-          } catch {}
-        }
+        const provider = "kilo";
 
         const cachedModelsStr = localStorage.getItem("voxkage_cached_models");
         if (cachedModelsStr) {
@@ -100,17 +91,11 @@ export default function ImageWidget({ query, isExpanded = false }: ImageWidgetPr
               const found = cachedModels.find(
                 (m: any) => m.name === activeModelName || m.api_key === activeModelName || m.id === activeModelName
               );
-              if (found && found.provider) {
-                return { model: activeModelName, provider: found.provider };
+              if (found) {
+                return { model: found.api_key || activeModelName, provider: "kilo" };
               }
             }
           } catch {}
-        }
-
-        // Heuristic fallback: if model name contains stepfun or kilo or step, provider is kilo
-        const lowerName = activeModelName.toLowerCase();
-        if (lowerName.includes("stepfun") || lowerName.includes("step 3.7") || lowerName.includes("kilo")) {
-          provider = "kilo";
         }
 
         return { model: activeModelName, provider };
@@ -118,7 +103,7 @@ export default function ImageWidget({ query, isExpanded = false }: ImageWidgetPr
         console.error("Model info resolution notice:", e);
       }
     }
-    return { model: "DeepSeek V4 Flash", provider: "opencode" };
+    return { model: "Auto Free", provider: "kilo" };
   };
 
   // Save lightweight session state metadata (query, page) to sessionStorage

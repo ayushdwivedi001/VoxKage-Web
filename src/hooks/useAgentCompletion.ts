@@ -14,6 +14,7 @@ import {
   logMessageFeedback,
   compactSession,
   BACKEND_URL,
+  getToken,
 } from "@/lib/api";
 
 // Session-level tool definitions cache to avoid re-fetching on every message
@@ -116,7 +117,7 @@ export default function useAgentCompletion({
     _setBuildModeState(mode);
     setStoredBuildMode(mode);
     try {
-      const token = localStorage.getItem("voxkage_jwt_token");
+      const token = getToken();
       const apiBase = BACKEND_URL;
       if (token) {
         fetch(`${apiBase}/user/settings-profile`, {
@@ -136,9 +137,24 @@ export default function useAgentCompletion({
   // Store real Word doc_state objects keyed by filename (e.g. "doc.docx" -> JSON string)
   const [wordArtifacts, setWordArtifacts] = React.useState<Map<string, string>>(new Map());
 
-  const resolveModelInfo = (name: string): { modelId: string; provider: "kilo" | "opencode"; originalName: string } => {
+  const resolveModelInfo = (name: string): { modelId: string; provider: "kilo"; originalName: string } => {
     const clean = (name || "").trim();
-    if (!clean) return { modelId: "deepseek-v4-flash-free", provider: "opencode", originalName: "DeepSeek V4 Flash" };
+    if (!clean) return { modelId: "kilo-auto/free", provider: "kilo", originalName: "Auto Free" };
+
+    const legacy = new Set([
+      "deepseek v4 flash",
+      "deepseek-v4-flash-free",
+      "deepseek-flash",
+      "gemini 3.5 flash",
+      "gemini-3.5-flash",
+      "claude 4.6 sonnet",
+      "claude-sonnet-4",
+      "mimo 2.5 free",
+      "mimo-v2.5-free",
+    ]);
+    if (legacy.has(clean.toLowerCase())) {
+      return { modelId: "kilo-auto/free", provider: "kilo", originalName: "Auto Free" };
+    }
 
     if (typeof window !== "undefined") {
       try {
@@ -147,10 +163,9 @@ export default function useAgentCompletion({
           const list = JSON.parse(cached);
           const match = list.find((m: any) => m.name === clean || m.api_key === clean);
           if (match) {
-            const isK = match.provider === "kilo" || (match.api_key && match.api_key.includes("/"));
             return {
               modelId: match.api_key || match.name,
-              provider: isK ? "kilo" : "opencode",
+              provider: "kilo",
               originalName: clean,
             };
           }
@@ -158,16 +173,7 @@ export default function useAgentCompletion({
       } catch (e) {}
     }
 
-    const lower = clean.toLowerCase();
-    if (clean.includes("/") || lower.includes("kilo")) {
-      return { modelId: clean, provider: "kilo", originalName: clean };
-    }
-    if (lower.includes("gemini")) return { modelId: "gemini-3.5-flash", provider: "opencode", originalName: clean };
-    if (lower.includes("claude") || lower.includes("sonnet")) return { modelId: "claude-sonnet-4", provider: "opencode", originalName: clean };
-    if (lower.includes("mimo")) return { modelId: "mimo-v2.5-free", provider: "opencode", originalName: clean };
-    if (lower.includes("deepseek")) return { modelId: "deepseek-v4-flash-free", provider: "opencode", originalName: clean };
-
-    return { modelId: clean, provider: "opencode", originalName: clean };
+    return { modelId: clean, provider: "kilo", originalName: clean };
   };
 
   const modelNameToKey = (name: string): string => {
@@ -373,23 +379,13 @@ export default function useAgentCompletion({
           sessionToolsCache[actualSessionId] = prepRes.tools;
         }
 
-        const { secureLoadKey } = await import("@/lib/secureStorage");
-        const emailKey = loginEmail.trim().toLowerCase();
-        const opencodeKey = await secureLoadKey(`voxkage_${emailKey}_opencode_api_key`);
-        const kiloKey = await secureLoadKey(`voxkage_${emailKey}_kilo_api_key`);
-
-        const activeProvider: "kilo" | "opencode" = initialInfo.provider;
-        const activeKey = activeProvider === "kilo" ? kiloKey : opencodeKey;
-
+        const activeProvider = "kilo";
+        const activeKey = getToken();
         if (!activeKey) {
-          throw new Error(`${activeProvider === "kilo" ? "Kilo" : "OpenCode"} API Key is missing. Please set it in Settings.`);
+          throw new Error("Session expired. Please sign in again.");
         }
 
-        const customProxyUrl = localStorage.getItem("voxkage_custom_proxy_url") || "";
         let targetUrl = "/api/completions/proxy";
-        if (customProxyUrl && customProxyUrl.trim() !== "" && activeProvider === "opencode") {
-          targetUrl = `${customProxyUrl.trim()}/zen/v1/chat/completions`;
-        }
 
         let loopCount = 0;
         const maxLoop = 12;
@@ -1034,23 +1030,13 @@ export default function useAgentCompletion({
             sessionToolsCache[currentSessionId!] = prepRes.tools;
           }
 
-          const { secureLoadKey } = await import("@/lib/secureStorage");
-          const emailKey = loginEmail.trim().toLowerCase();
-          const opencodeKey = await secureLoadKey(`voxkage_${emailKey}_opencode_api_key`);
-          const kiloKey = await secureLoadKey(`voxkage_${emailKey}_kilo_api_key`);
-
-          const activeProvider: "kilo" | "opencode" = initialInfo.provider;
-          const activeKey = activeProvider === "kilo" ? kiloKey : opencodeKey;
-
+          const activeProvider = "kilo";
+          const activeKey = getToken();
           if (!activeKey) {
-            throw new Error(`${activeProvider === "kilo" ? "Kilo" : "OpenCode"} API Key is missing. Please set it in Settings.`);
+            throw new Error("Session expired. Please sign in again.");
           }
 
-          const customProxyUrl = localStorage.getItem("voxkage_custom_proxy_url") || "";
           let targetUrl = "/api/completions/proxy";
-          if (customProxyUrl && customProxyUrl.trim() !== "" && activeProvider === "opencode") {
-            targetUrl = `${customProxyUrl.trim()}/zen/v1/chat/completions`;
-          }
 
           let loopCount = 0;
           const maxLoop = 12;

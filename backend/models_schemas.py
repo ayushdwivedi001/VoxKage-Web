@@ -73,7 +73,7 @@ class SaveSettingsProfileRequest(BaseModel):
 class PreparePayloadRequest(BaseModel):
     message: str
     attachments: Optional[List[dict]] = []
-    model: Optional[str] = "deepseek-flash"
+    model: Optional[str] = "kilo-auto/free"
     variant: Optional[str] = "High"
     client_time: Optional[str] = None
     skip_tools: Optional[bool] = False

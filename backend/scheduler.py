@@ -100,8 +100,16 @@ def match_cron_field(pattern: str, value: int, min_val: int, max_val: int) -> bo
 async def parse_schedule_prompt_with_llm(query: str, user_id: str) -> str:
     """
     Parses a schedule prompt and returns a configured <ScheduleSetup ... /> tag.
+    Prioritizes the user's selected model and only falls back to kilo-auto/free on failure.
     """
-    from opencode_client import query_opencode_zen
+    from kilo_client import query_kilo_ai, DEFAULT_KILO_FALLBACK_MODEL
+
+    user_profile = {}
+    try:
+        user_profile = get_user_settings_profile(user_id) or {}
+    except Exception:
+        pass
+    selected_model = user_profile.get("selected_model") or user_profile.get("selectedModel") or DEFAULT_KILO_FALLBACK_MODEL
     
     current_time_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     
@@ -122,15 +130,20 @@ async def parse_schedule_prompt_with_llm(query: str, user_id: str) -> str:
         f"<ScheduleSetup timings=\"[timing description]\" interval=\"[interval_hours]\" cron=\"[cron_expression]\" instruction=\"[clean_instruction]\" suggested_name=\"[suggested_name]\" estimated_loops=\"[estimated_loops]\" />"
     )
     
-    try:
-        res = await query_opencode_zen(prompt, model_key="deepseek-flash")
-        res = res.strip()
-        import re
-        match = re.search(r'(<ScheduleSetup\s+.*?\s*/>)', res, re.DOTALL | re.IGNORECASE)
-        if match:
-            return match.group(1)
-    except Exception as e:
-        print(f"[-] Failed to query LLM for schedule parsing: {e}")
+    candidates = [selected_model]
+    if selected_model != DEFAULT_KILO_FALLBACK_MODEL:
+        candidates.append(DEFAULT_KILO_FALLBACK_MODEL)
+
+    for candidate_model in candidates:
+        try:
+            res = await query_kilo_ai(prompt, model_key=candidate_model)
+            res = res.strip()
+            import re
+            match = re.search(r'(<ScheduleSetup\s+.*?\s*/>)', res, re.DOTALL | re.IGNORECASE)
+            if match:
+                return match.group(1)
+        except Exception as e:
+            print(f"[-] Failed to query LLM ({candidate_model}) for schedule parsing: {e}")
         
     return f'<ScheduleSetup timings="every 24 hours" interval="24" cron="0 0 * * *" instruction="{query}" suggested_name="Schedule Job 1" estimated_loops="5" />'
 
@@ -199,7 +212,7 @@ async def execute_schedule_job(schedule: dict):
         
         # Resolve user's active model and variant settings from profile
         user_profile = get_user_settings_profile(user_id)
-        active_model_name = user_profile.get("selected_model") or user_profile.get("selectedModel") or "deepseek-flash"
+        active_model_name = user_profile.get("selected_model") or user_profile.get("selectedModel") or "kilo-auto/free"
         active_variant = user_profile.get("selected_variant") or user_profile.get("selectedVariant") or "Max"
 
         # Trigger isolated background CronTaskAgent via Cloudflare CORS proxy (No rate limits, no cloud IP blocks)
