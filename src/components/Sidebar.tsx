@@ -158,7 +158,7 @@ export default function Sidebar({
     return () => mq.removeEventListener("change", handler);
   }, [themeMode]);
 
-  const glassBtnStyle = "border border-white/10 bg-white/5 backdrop-blur-md shadow-sm transition-all duration-200";
+  const glassBtnStyle = "border border-white/10 [.light_&]:border-black/10 bg-white/5 [.light_&]:bg-transparent backdrop-blur-md [.light_&]:backdrop-blur-none shadow-sm [.light_&]:shadow-none transition-all duration-200";
 
   // Touch Swipe to close drawer on mobile
   const touchStartXRef = React.useRef<number | null>(null);
@@ -267,7 +267,7 @@ export default function Sidebar({
                   }}
                   className={`flex items-center justify-center w-[36px] h-[36px] rounded-lg text-zinc-100 hover:text-white transition-all duration-200 active:scale-95 cursor-pointer ${
                     isChatActive
-                      ? "bg-[#141418] border border-zinc-700/80 shadow-md md:border-white/10 md:bg-white/5 md:backdrop-blur-md"
+                      ? "bg-[#141418] border border-zinc-700/80 shadow-md [.light_&]:shadow-none md:border-white/10 [.light_&]:md:border-black/10 md:bg-white/5 [.light_&]:md:bg-transparent md:backdrop-blur-md [.light_&]:md:backdrop-blur-none"
                       : glassBtnStyle
                   }`}
                   aria-label="Expand sidebar"

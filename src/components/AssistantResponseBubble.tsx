@@ -1032,8 +1032,22 @@ export default function AssistantResponseBubble({
   const activeStep = processedThoughts.find(t => t.status === "pending") || (isMsgRunning ? processedThoughts[processedThoughts.length - 1] : null);
   
   const formatDuration = (sec: number) => {
-    if (!sec) return "0s";
-    return sec % 1 === 0 ? `${sec}s` : `${sec.toFixed(1)}s`;
+    if (!sec || sec < 0) return "0s";
+    if (sec < 60) {
+      return sec % 1 === 0 ? `${sec}s` : `${sec.toFixed(1)}s`;
+    }
+    const totalSeconds = Math.round(sec);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const remainingSeconds = totalSeconds % 60;
+
+    if (hours > 0) {
+      if (minutes > 0 && remainingSeconds > 0) return `${hours}h ${minutes}m ${remainingSeconds}s`;
+      if (minutes > 0) return `${hours}h ${minutes}m`;
+      if (remainingSeconds > 0) return `${hours}h ${remainingSeconds}s`;
+      return `${hours}h`;
+    }
+    return remainingSeconds > 0 ? `${minutes}m ${remainingSeconds}s` : `${minutes}m`;
   };
 
   const isThinkingActive = msg.status === "thinking" || msg.status === "streaming";
@@ -1082,7 +1096,9 @@ export default function AssistantResponseBubble({
               {displayLabel}
             </span>
             {isThinkingActive && (
-              <span className={`text-[11.5px] font-mono flex-shrink-0 ${isLightMode ? "text-[#525250]" : "text-zinc-600"}`}>({elapsedSeconds}s)</span>
+              <span className={`text-[11.5px] font-mono flex-shrink-0 ${isLightMode ? "text-[#525250]" : "text-zinc-600"}`}>
+                ({formatDuration(elapsedSeconds)})
+              </span>
             )}
           </div>
         )}
