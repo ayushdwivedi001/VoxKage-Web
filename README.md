@@ -82,8 +82,9 @@ flowchart TB
 
 ## Core Capabilities
 
-### Execution Modes & Context Control
-- **Plan Mode & Work Mode**: Plan Mode (`src/components/PlanOutputCard.tsx`) generates structured `<plan>` specifications without mutating files or executing search loops. Users can attach inline review comments to a plan and click **Proceed** to execute it in Work Mode with live `<task_list>` tracking.
+### Execution Modes, Live Tasks & Context Control
+- **Plan Mode & Work Mode**: Plan Mode (`src/components/PlanOutputCard.tsx`) generates structured `<plan>` specifications without mutating files or executing search loops. Users can attach inline review comments to a plan and click **Proceed** to execute it in Work Mode.
+- **Session-Scoped Live Task Progress (`update_task_list`, `src/components/TaskListWidget.tsx`)**: Multi-step plans emit `<task_list>` checklists above the prompt bar that update in real time via the `update_task_list` tool (`backend/tool_schemas.py`, `backend/agent_loop.py`), remain isolated per session, and auto-dismiss once all tasks complete. Active thinking and `"Thought for ..."` timers format durations cleanly across seconds, minutes, and hours (`5s`, `1m 30s`, `1h 5m`).
 - **Kilo Code Model Catalog, Synced Favourites & Reasoning Variants**: Searches the live Kilo Code catalog directly (filtering free models via `"free"` and marking paid models with `Upgrade`), persists user-starred favourites per account across desktop and mobile without hardcoded defaults, and supports reasoning presets (`Low`, `Medium`, `High`, `Max`) that tune temperature, `max_tokens` (`2048` to `32768`), and penalties (`backend/agent_loop.py`).
 - **Context Compaction (`/compact`)**: Summarizes long conversation histories into a dense technical brief (`backend/compaction.py`) using the user's selected Kilo model first (with `kilo-auto/free` fallback), prunes older messages, and updates the live context window percentage indicator.
 
@@ -105,8 +106,13 @@ flowchart TB
 - Typing `/schedule <timing and task>` parses local time (defaulting to IST `+05:30` when unspecified) into a UTC cron expression and presents a confirmation card (`src/components/ScheduleSetupWidget.tsx`).
 - `backend/scheduler.py` evaluates active schedules in the background and spawns isolated `CronTaskAgent` loops (`backend/cron_agent.py`), prioritizing the user's selected Kilo Code model first (including free models) and falling back to `kilo-auto/free` only if the chosen model fails.
 
-### Rich Inline Widgets & Security
+### Rich Inline Widgets, Sharing & Native PDF Export
 - **Interactive Response Widgets**: Maps (`Leaflet` / `MapLibre`), analytics charts (`Recharts`), collapsible timelines, weather cards, Mermaid diagrams, KaTeX math, live image search grids, and a consulted-sources drawer.
+- **3-Dots Menu & Browser Print-to-PDF (`src/components/ChatHeader.tsx`, `src/components/ChatPrintView.tsx`)**: The chat header menu provides **Download PDF** and **Share as link**. Print-to-PDF triggers `window.print()` with `@media print` document styling, converting non-printable widgets (`Map`, `Weather`, `Chart`, `Timeline`, `FunctionPlot`, `ScheduleSetup`, MCP workspace cards, galleries, Mermaid specs, and generated code files) into readable static print blocks without raw markup.
+- **Signed Share Links & Recipient Cloning (`backend/routers/sessions_router.py`, `backend/database.py`)**:
+  - `POST /sessions/{id}/share` mints HS256-signed `chat_share` tokens bound to `session_id` and owner while keeping private `/sessions/{id}` routes locked behind user ownership checks.
+  - **Logged-out visitors** (`GET /sessions/shared/{id}?share_token=...`) open the conversation and inspect/download generated workspace artifacts in strict read-only mode (sidebar hidden; edits/retries/comments disabled) with a `"Want access to modify the chat? Sign-up to VoxKage"` CTA that preserves the pending share link across sign-up/OAuth.
+  - **Signed-in recipients** (`POST /sessions/shared/clone`) automatically clone the shared conversation, messages, generated code artifacts, and session attachments into their own sidebar sessions (with duplicate-clone prevention via `cloned_shares` in `settings_profile`).
 - **Authentication & Hardening (`backend/auth.py`, `backend/config.py`)**: Email OTP (signup, login, password reset), `bcrypt` password login, Google OAuth, 365-day JWT with hashed refresh-token rotation, CSRF `Origin`/`Referer` validation on `/auth/*`, and per-endpoint rate limiting.
 
 ---
@@ -213,7 +219,7 @@ python laptop_bridge.py --local
 1. Open [http://localhost:3000](http://localhost:3000) and sign in via Email OTP, Password, or Google OAuth.
 2. You enter the workspace directly—open the model selector to pick from Kilo Code's free or upgrade models, star favourites to sync them across devices, and pick a reasoning variant (`Low`–`Max`).
 3. Toggle between **Work** and **Plan** mode in the prompt bar, attach documents up to 50 MB, or connect Gmail, Google Drive, Google Calendar, Notion, and Microsoft Word from the connectors menu.
-4. Use `/schedule <when> <task>` to create recurring cron automations and `/compact` to compress long conversation histories.
+4. Use `/schedule <when> <task>` to create recurring cron automations, `/compact` to compress long conversation histories, and the header `⋮` menu to export a clean PDF or share a conversation link.
 
 ---
 
@@ -240,7 +246,7 @@ VoxKage-Web/
 │   │   ├── [sessionId]/            # Direct session route
 │   │   ├── layout.tsx              # Root layout, theme boot script, KaTeX styles
 │   │   └── page.tsx                # Main application shell
-│   ├── components/                 # Chat workspace, FileInspectorPanel, WordDocumentViewer, widgets, modals
+│   ├── components/                 # Chat workspace, ChatPrintView, TaskListWidget, FileInspectorPanel, widgets, modals
 │   ├── hooks/                      # useAgentCompletion, useAttachments, useAuth, useChatSessions, usePanelResizer
 │   └── lib/                        # api.ts, modelsHelper.ts, chatHelpers.tsx, buildModeStore.ts
 ├── backend/
