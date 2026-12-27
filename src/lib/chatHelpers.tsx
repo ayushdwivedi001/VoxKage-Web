@@ -200,8 +200,18 @@ export const extractFilesFromContent = (content: string, userPromptFilenames: st
         } else if (ext === "tsx" || ext === "jsx") {
           fileName = `App.${ext}`;
         } else if (ext === "html") {
-          if (codeLower.includes("grocery")) fileName = "grocery_app.html";
-          else fileName = "index.html";
+          const titleMatch = code.match(/<title[^>]*>([^<]+)<\/title>/i);
+          if (titleMatch && titleMatch[1].trim()) {
+            const slug = titleMatch[1]
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/^-+|-+$/g, "")
+              .slice(0, 36);
+            fileName = slug ? `${slug}.html` : `app_${files.length + 1}.html`;
+          } else {
+            fileName = `app_${files.length + 1}.html`;
+          }
         } else if (ext === "css") {
           fileName = "styles.css";
         } else {
@@ -423,6 +433,67 @@ export const computeSessionFiles = (messages: Message[]) => {
   });
 
   return list;
+};
+
+export interface WorkspaceFileEntry {
+  code: string;
+  language?: string;
+  version?: number;
+  verified?: boolean;
+  runtime_verified?: boolean;
+}
+
+export const mergeWorkspaceFiles = (
+  messageFiles: Array<{ name: string; type: string; versions: Array<{ version: number; code: string }> }>,
+  workspaceFilesMap?: Record<string, WorkspaceFileEntry> | null
+): Array<{ name: string; type: string; versions: Array<{ version: number; code: string }> }> => {
+  if (!workspaceFilesMap || Object.keys(workspaceFilesMap).length === 0) {
+    return messageFiles;
+  }
+
+  const merged: Array<{ name: string; type: string; versions: Array<{ version: number; code: string }> }> = [];
+  const wsEntries = Object.entries(workspaceFilesMap);
+
+  for (const [name, meta] of wsEntries) {
+    if (!name || typeof meta?.code !== "string") continue;
+    const fromMessages = messageFiles.find((f) => f.name.toLowerCase() === name.toLowerCase());
+    const versions = fromMessages ? [...fromMessages.versions] : [];
+    const lastVer = versions[versions.length - 1];
+    if (!lastVer || lastVer.code !== meta.code) {
+      versions.push({
+        version: Math.max((lastVer?.version || 0) + 1, meta.version || versions.length + 1),
+        code: meta.code,
+      });
+    }
+    const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "txt";
+    const fallbackType =
+      ext === "html" || ext === "htm"
+        ? "HTML · HTML"
+        : ext === "css"
+        ? "CSS · CSS"
+        : ext === "py"
+        ? "Python · PYTHON"
+        : ext === "js" || ext === "jsx"
+        ? `JavaScript · ${ext.toUpperCase()}`
+        : ext === "ts" || ext === "tsx"
+        ? `TypeScript · ${ext.toUpperCase()}`
+        : `${ext.toUpperCase()} · ${ext.toUpperCase()}`;
+
+    merged.push({
+      name,
+      type: fromMessages?.type || fallbackType,
+      versions,
+    });
+  }
+
+  // Keep non-code Word DOCX artifacts intact even if tracked outside code workspace
+  for (const f of messageFiles) {
+    if (f.name.toLowerCase().endsWith(".docx") && !merged.some((m) => m.name.toLowerCase() === f.name.toLowerCase())) {
+      merged.push(f);
+    }
+  }
+
+  return merged;
 };
 export interface SourceItem {
   title: string;

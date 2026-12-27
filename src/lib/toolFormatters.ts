@@ -313,6 +313,131 @@ export function formatToolStep(tc: any): FormattedToolStep {
     };
   }
 
+  // ── 7.5 Virtual IDE Code Workspace Tools ───────────────────────────────
+  if (cleanName === "list_code_files") {
+    return {
+      id: stepId,
+      label: "Listing session workspace files",
+      shortLabel: "Listing workspace...",
+      status: "pending",
+      type: "code",
+      provider: "Workspace IDE",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  if (cleanName === "create_code_file") {
+    const fn = args.filename || "file";
+    return {
+      id: stepId,
+      label: `Creating ${fn}`,
+      shortLabel: `Writing ${fn}...`,
+      status: "pending",
+      type: "code",
+      provider: "Workspace IDE",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  if (cleanName === "update_code_file") {
+    const fn = args.filename || "file";
+    return {
+      id: stepId,
+      label: `Editing ${fn}`,
+      shortLabel: `Updating ${fn}...`,
+      status: "pending",
+      type: "code",
+      provider: "Workspace IDE",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  if (cleanName === "read_code_file") {
+    const fn = args.filename || "file";
+    return {
+      id: stepId,
+      label: `Reading ${fn}`,
+      shortLabel: `Inspecting ${fn}...`,
+      status: "pending",
+      type: "code",
+      provider: "Workspace IDE",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  if (cleanName === "search_code_files") {
+    const q = args.query || "";
+    return {
+      id: stepId,
+      label: q ? `Searching codebase for "${q}"` : "Searching workspace files",
+      shortLabel: "Searching codebase...",
+      status: "pending",
+      type: "code",
+      provider: "Workspace IDE",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  if (cleanName === "rename_code_file") {
+    return {
+      id: stepId,
+      label: `Renaming ${args.old_filename || "file"} -> ${args.new_filename || "file"}`,
+      shortLabel: "Renaming file...",
+      status: "pending",
+      type: "code",
+      provider: "Workspace IDE",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  if (cleanName === "delete_code_file") {
+    const fn = args.filename || "file";
+    return {
+      id: stepId,
+      label: `Deleting ${fn}`,
+      shortLabel: `Deleting ${fn}...`,
+      status: "pending",
+      type: "code",
+      provider: "Workspace IDE",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  if (cleanName === "verify_code_file") {
+    const fn = args.filename || "file";
+    return {
+      id: stepId,
+      label: `Verifying syntax & imports for ${fn}`,
+      shortLabel: `Verifying ${fn}...`,
+      status: "pending",
+      type: "code",
+      provider: "Workspace IDE",
+      toolName: rawName,
+      args,
+    };
+  }
+
+  if (cleanName === "verify_preview") {
+    const entry = args.entry_file || "preview sandbox";
+    return {
+      id: stepId,
+      label: `Checking live browser console for ${entry}`,
+      shortLabel: "Checking console errors...",
+      status: "pending",
+      type: "code",
+      provider: "Live Sandbox",
+      toolName: rawName,
+      args,
+    };
+  }
+
   // ── 8. System & OS Control ─────────────────────────────────────────────
   if (cleanName === "run_shell_command" || cleanName === "system_control" || cleanName === "laptop_command") {
     const cmd = args.command || args.cmd || "";

@@ -420,13 +420,24 @@ TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
+            "name": "list_code_files",
+            "description": "List all codebase files locked inside the current chat session workspace along with language, line counts, versions, and verification status.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "create_code_file",
-            "description": "Create a virtual code file in the session workspace (e.g. 'index.html', 'grocery_app.html', 'App.tsx', 'styles.css', 'server.py'). ALWAYS call this tool first when building or creating an app, website, or multi-line code project so the file is created in the workspace.",
+            "description": "Create a new codebase file locked to this chat session workspace. Always choose a descriptive semantic filename reflecting the app/page (e.g., 'todo-list.html', '3d-solar-system.html', 'styles.css', 'app.js', 'App.tsx') rather than generic 'index.html' unless the user requested 'index.html' or a multi-page root entrypoint.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": {"type": "string", "description": "The exact name of the file to create (e.g., 'index.html', 'grocery_app.html', 'App.tsx')."},
-                    "content": {"type": "string", "description": "The complete source code or initial template content for the file."}
+                    "filename": {"type": "string", "description": "Semantic file name to create (e.g., 'todo-list.html', 'solar-system-3d.html', 'styles.css', 'App.tsx')."},
+                    "content": {"type": "string", "description": "The complete, production-quality source code for the file."}
                 },
                 "required": ["filename", "content"]
             }
@@ -436,12 +447,12 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "update_code_file",
-            "description": "Update or edit an existing virtual code file in the active session workspace using replacement code or SEARCH/REPLACE diff blocks.",
+            "description": "Edit an existing codebase file in the active session workspace using targeted SEARCH/REPLACE diff blocks or full replacement content. Use read_code_file or search_code_files first so SEARCH blocks match exact existing lines.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": {"type": "string", "description": "The exact name of the file to update (e.g., 'index.html')."},
-                    "content": {"type": "string", "description": "The new full content or SEARCH/REPLACE diff block for targeted line edits."}
+                    "filename": {"type": "string", "description": "The exact name of the existing workspace file to update."},
+                    "content": {"type": "string", "description": "Targeted SEARCH/REPLACE diff block(s) or full updated file content."}
                 },
                 "required": ["filename", "content"]
             }
@@ -451,13 +462,58 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "read_code_file",
-            "description": "Read the contents of a specific virtual code file in the current active session workspace (e.g. 'index.html', 'grocery_app.html'). Use this tool during Stage 3 of the coding workflow to review written code.",
+            "description": "Read the contents (with optional line range) of an existing file in the session-locked workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": {"type": "string", "description": "The exact name of the file to read in the current active workspace."},
+                    "filename": {"type": "string", "description": "The exact name of the workspace file to read."},
                     "start_line": {"type": "integer", "description": "Optional starting line number (1-based)."},
-                    "end_line": {"type": "integer", "description": "Optional ending line number (1-based)."}
+                    "end_line": {"type": "integer", "description": "Optional ending line number (1-based)."},
+                    "numbered": {"type": "boolean", "description": "If true, include 1-based line numbers on each line for precise edits."}
+                },
+                "required": ["filename"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code_files",
+            "description": "Search for a text string or pattern across all files (HTML, CSS, JS, TSX, Python) in the session workspace, returning matching filenames, line numbers, and snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Text substring or regex pattern to search for."},
+                    "filename": {"type": "string", "description": "Optional specific workspace filename to scope the search."}
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rename_code_file",
+            "description": "Rename or move an existing workspace file cleanly while keeping its version history.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "old_filename": {"type": "string", "description": "Current filename in the session workspace."},
+                    "new_filename": {"type": "string", "description": "New filename to assign."}
+                },
+                "required": ["old_filename", "new_filename"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_code_file",
+            "description": "Permanently delete a file from the active session workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "description": "The exact workspace filename to delete."}
                 },
                 "required": ["filename"]
             }
@@ -467,13 +523,26 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "verify_code_file",
-            "description": "Perform deep syntax checking, bracket validation, and JavaScript compilation verification on a specific workspace code file. Returns valid: true if syntax is clean, or exact line numbers and error traces if syntax errors exist.",
+            "description": "Run server-side syntax, compilation, HTML tag, CSS, JS/TS/JSX, and local import validation on a workspace file. Returns exact line numbers and errors if invalid.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "filename": {"type": "string", "description": "The exact name of the workspace code file to verify (e.g. 'index.html', 'app.py', 'styles.css')."}
+                    "filename": {"type": "string", "description": "The exact name of the workspace code file to verify."}
                 },
                 "required": ["filename"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_preview",
+            "description": "MANDATORY for web apps/websites before finishing: Executes the workspace app in the live browser preview sandbox, captures all runtime console.error, window.onerror, unhandledrejection, Babel transpile errors, missing module/asset loads, and DOM render health.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "entry_file": {"type": "string", "description": "Optional entry HTML/JSX/TSX filename to boot in the preview sandbox (defaults to the primary workspace entry file)."}
+                }
             }
         }
     },

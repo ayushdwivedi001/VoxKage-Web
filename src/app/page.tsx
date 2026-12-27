@@ -25,7 +25,7 @@ import { useParams } from "next/navigation";
 
 // Lib/Helpers
 import { Attachment } from "@/components/MessageAttachmentsRow";
-import { computeSessionFiles, Message } from "@/lib/chatHelpers";
+import { computeSessionFiles, mergeWorkspaceFiles, Message, WorkspaceFileEntry } from "@/lib/chatHelpers";
 import { getGreeting, extractNameFromEmail, getRelativeTime } from "@/lib/greetings";
 import { mapModelsList } from "@/lib/modelsHelper";
 import {
@@ -52,6 +52,7 @@ export default function Home() {
   const [showLoginForShare, setShowLoginForShare] = useState(false);
   const [sharedSessionTitle, setSharedSessionTitle] = useState("Shared Chat");
   const [sharedMessages, setSharedMessages] = useState<Message[]>([]);
+  const [sharedWorkspaceFiles, setSharedWorkspaceFiles] = useState<Record<string, WorkspaceFileEntry>>({});
   const [sharedContextPercent, setSharedContextPercent] = useState(0);
   const [isSharedLoading, setIsSharedLoading] = useState(false);
   const [sharedLoadError, setSharedLoadError] = useState<string | null>(null);
@@ -302,7 +303,9 @@ export default function Home() {
     setActiveFile,
     hasVisitedRef,
     abortControllerRef,
-    sessionArtifacts: computeSessionFiles(chatSessions.messages),
+    sessionArtifacts: mergeWorkspaceFiles(computeSessionFiles(chatSessions.messages), chatSessions.workspaceFiles),
+    workspaceFiles: chatSessions.workspaceFiles,
+    setWorkspaceFiles: chatSessions.setWorkspaceFiles,
     setShowArtifactsPanel,
     setJumpToLine,
     loginEmail: auth.loginEmail,
@@ -366,6 +369,7 @@ export default function Home() {
           thinkingSteps: [],
         }));
         setSharedMessages(mapped);
+        setSharedWorkspaceFiles(data.workspaceFiles || {});
         setSharedContextPercent(data.contextPercent || 0);
       })
       .catch((err: any) => {
@@ -524,6 +528,7 @@ export default function Home() {
     }
     chatSessions.setCurrentSessionId(null);
     chatSessions.setMessages([]);
+    chatSessions.setWorkspaceFiles({});
     setIsChatActive(false);
     chatSessions.setChatTitle("Greeting");
     chatSessions.setContextPercent(0);
@@ -713,7 +718,10 @@ export default function Home() {
   };
 
   // Merge Word artifacts (real doc_state from MCP tool calls) into session artifacts
-  const codeSessionFiles = computeSessionFiles(effectiveMessages);
+  const codeSessionFiles = mergeWorkspaceFiles(
+    computeSessionFiles(effectiveMessages),
+    isSharedReadOnly ? sharedWorkspaceFiles : chatSessions.workspaceFiles
+  );
   const wordFiles = isSharedReadOnly
     ? []
     : Array.from((agentCompletion.wordArtifacts || new Map()).entries()).map(([name, content]) => ({

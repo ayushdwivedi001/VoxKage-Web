@@ -79,6 +79,10 @@ def update_session_name(session_id: str, user_id: str, name: str) -> dict:
 def delete_session(session_id: str, user_id: str) -> dict:
     db = get_db()
     res = execute_with_retry(db.table("sessions").delete().eq("id", session_id).eq("user_id", user_id))
+    try:
+        delete_session_workspace(session_id)
+    except Exception as e:
+        print(f"[-] Warning: Failed to delete workspace record for {session_id}: {e}")
     return {"status": "success", "deleted_session_id": session_id}
 
 def toggle_session_star(session_id: str, user_id: str, is_starred: bool) -> dict:
@@ -133,6 +137,13 @@ def clone_session_for_user(source_session_id: str, source_owner_id: str, target_
                 "timestamp": (base_time + timedelta(milliseconds=idx)).isoformat(),
             })
         execute_with_retry(db.table("messages").insert(rows))
+
+    try:
+        src_workspace = get_session_workspace(source_session_id, source_owner_id)
+        if src_workspace.get("files") or src_workspace.get("deleted"):
+            save_session_workspace(new_session_id, src_workspace, target_user_id)
+    except Exception as e:
+        print(f"[-] Warning: Failed to clone workspace for {source_session_id}: {e}")
 
     return new_session
 
@@ -669,6 +680,118 @@ def set_system_kilo_api_key(kilo_key: str) -> bool:
     _SYSTEM_KILO_KEY_CACHE["key"] = clean_key
     _SYSTEM_KILO_KEY_CACHE["ts"] = time.time()
     return True
+
+
+# --- Session-Locked Code Workspace Persistence (Zero-DDL Supabase) ---
+WORKSPACE_KEY_PREFIX = "__workspace__:"
+
+
+def _workspace_key(session_id: str) -> str:
+    return f"{WORKSPACE_KEY_PREFIX}{session_id}"
+
+
+def _infer_file_language(filename: str) -> str:
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
+    return {
+        "py": "python",
+        "js": "javascript",
+        "jsx": "jsx",
+        "ts": "typescript",
+        "tsx": "tsx",
+        "html": "html",
+        "htm": "html",
+        "css": "css",
+        "json": "json",
+        "md": "markdown",
+    }.get(ext, ext)
+
+
+def get_session_workspace(session_id: str, user_id: str | None = None) -> dict:
+    """
+    Loads the persistent virtual codebase locked to a chat session.
+    Backfills once from historical assistant code blocks for legacy sessions.
+    """
+    if user_id is not None:
+        get_session(session_id, user_id)
+
+    db = get_db()
+    wkey = _workspace_key(session_id)
+    res = execute_with_retry(
+        db.table("user_settings").select("settings_profile").eq("user_id", wkey)
+    )
+    if res.data:
+        profile = res.data[0].get("settings_profile") or {}
+        files = profile.get("files") if isinstance(profile.get("files"), dict) else {}
+        deleted = profile.get("deleted") if isinstance(profile.get("deleted"), list) else []
+        return {"files": files, "deleted": deleted}
+
+    # Legacy backfill from saved session messages (only for older sessions without workspace record)
+    try:
+        from agent_loop import extract_virtual_files_from_history
+        history = get_session_messages(session_id)
+        legacy_files = extract_virtual_files_from_history(history, None)
+    except Exception:
+        legacy_files = {}
+
+    if legacy_files:
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        files_dict = {
+            fname: {
+                "code": code,
+                "language": _infer_file_language(fname),
+                "version": 1,
+                "verified": False,
+                "runtime_verified": False,
+                "updated_at": now_iso,
+            }
+            for fname, code in legacy_files.items()
+            if fname and code is not None
+        }
+        workspace = {"files": files_dict, "deleted": []}
+        try:
+            save_session_workspace(session_id, workspace, user_id=None)
+        except Exception:
+            pass
+        return workspace
+
+    return {"files": {}, "deleted": []}
+
+
+def save_session_workspace(session_id: str, workspace: dict, user_id: str | None = None) -> dict:
+    """Persists the session-locked virtual codebase dictionary into Supabase."""
+    if user_id is not None:
+        get_session(session_id, user_id)
+
+    db = get_db()
+    wkey = _workspace_key(session_id)
+    payload = {
+        "files": workspace.get("files") or {},
+        "deleted": workspace.get("deleted") or [],
+    }
+    check = execute_with_retry(db.table("user_settings").select("user_id").eq("user_id", wkey))
+    if check.data:
+        execute_with_retry(
+            db.table("user_settings").update({
+                "settings_profile": payload,
+                "updated_at": "now()",
+            }).eq("user_id", wkey)
+        )
+    else:
+        execute_with_retry(
+            db.table("user_settings").insert({
+                "user_id": wkey,
+                "favorite_models": [],
+                "settings_profile": payload,
+                "updated_at": "now()",
+            })
+        )
+    return payload
+
+
+def delete_session_workspace(session_id: str) -> None:
+    """Removes the session-locked workspace record when a session is deleted."""
+    db = get_db()
+    execute_with_retry(db.table("user_settings").delete().eq("user_id", _workspace_key(session_id)))
 
 
 

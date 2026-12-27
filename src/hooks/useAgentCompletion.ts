@@ -1,9 +1,10 @@
 "use client";
 
 import React from "react";
-import { Message, computeSessionFiles } from "@/lib/chatHelpers";
+import { Message, WorkspaceFileEntry, computeSessionFiles, mergeWorkspaceFiles } from "@/lib/chatHelpers";
 import { Attachment } from "@/components/MessageAttachmentsRow";
 import { getStoredBuildMode, setStoredBuildMode } from "@/lib/buildModeStore";
+import { runHiddenPreviewVerification } from "@/lib/previewSandbox";
 import {
   createSession,
   adoptDraftFiles,
@@ -16,6 +17,83 @@ import {
   BACKEND_URL,
   getToken,
 } from "@/lib/api";
+
+const isRunnableWebFile = (fname: string) => /\.(html?|jsx?|tsx?|css)$/i.test(fname);
+
+const langTagFromFilename = (fname: string) => {
+  const ext = fname.includes(".") ? fname.split(".").pop()!.toLowerCase() : "txt";
+  if (ext === "html" || ext === "htm") return "html";
+  if (ext === "css") return "css";
+  if (ext === "py") return "python";
+  if (ext === "js" || ext === "jsx") return "javascript";
+  if (ext === "ts" || ext === "tsx") return "typescript";
+  return ext;
+};
+
+const upsertFileCodeFence = (content: string, fname: string, fcode: string): string => {
+  const langTag = langTagFromFilename(fname);
+  const block = `\`\`\`${langTag} ${fname}\n${fcode}\n\`\`\``;
+  const escapedName = fname.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`\`\`\`[\\w+-]*\\s+${escapedName}\\r?\\n[\\s\\S]*?\`\`\``, "g");
+  if (pattern.test(content)) {
+    return content.replace(pattern, () => block);
+  }
+  return content ? `${content}\n\n${block}` : block;
+};
+
+const stripFileCodeFence = (content: string, fname: string): string => {
+  const escapedName = fname.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`\\n*\\\`\\\`\\\`[\\w+-]*\\s+${escapedName}\\r?\\n[\\s\\S]*?\\\`\\\`\\\``, "g");
+  return content.replace(pattern, "").trim();
+};
+
+const buildPromptWithWorkspaceContext = (
+  rawText: string,
+  editingFile: string | null,
+  comments: any[],
+  messages: Message[],
+  workspaceFiles: Record<string, WorkspaceFileEntry>
+): string => {
+  const sessionFiles = mergeWorkspaceFiles(computeSessionFiles(messages), workspaceFiles);
+  const siblingNames = sessionFiles.map((f) => f.name);
+  const sections: string[] = [];
+
+  if (editingFile) {
+    const matchingFile = sessionFiles.find((f) => f.name.toLowerCase() === editingFile.toLowerCase());
+    if (matchingFile && matchingFile.versions.length > 0) {
+      const fileCode = matchingFile.versions[matchingFile.versions.length - 1].code;
+      const linkedOthers = siblingNames.filter((n) => n.toLowerCase() !== editingFile.toLowerCase());
+      const linkedNote = linkedOthers.length > 0
+        ? `\nLinked Session Workspace Files: ${linkedOthers.join(", ")}`
+        : "";
+      sections.push(
+        `[Editing File: ${matchingFile.name}]${linkedNote}\nFile Content:\n\`\`\`\n${fileCode}\n\`\`\``
+      );
+    }
+  }
+
+  if (comments.length > 0) {
+    const commentCtx = comments
+      .map((c) => {
+        const matchingFile = sessionFiles.find((f) => f.name === c.fileName);
+        let snippet = "";
+        if (matchingFile && matchingFile.versions.length > 0) {
+          const code = matchingFile.versions[matchingFile.versions.length - 1].code;
+          const lines = code.split("\n");
+          const start = Math.max(0, c.line - 11);
+          const end = Math.min(lines.length, c.line + 10);
+          const snippetLines = lines.slice(start, end).map((l, idx) => `${start + idx + 1}: ${l}`);
+          snippet = `\n[Code Snippet around line ${c.line} of ${c.fileName}]:\n\`\`\`\n${snippetLines.join("\n")}\n\`\`\``;
+        }
+        return `[User Comment on ${c.fileName} at line ${c.line}]: "${c.text}"${snippet}`;
+      })
+      .join("\n\n");
+    sections.push(`Code Comments Context:\n${commentCtx}`);
+  }
+
+  if (sections.length === 0) return rawText;
+  return `${sections.join("\n\n")}\n\nUser Question:\n${rawText}`;
+};
 
 // Session-level tool definitions cache to avoid re-fetching on every message
 export const sessionToolsCache: Record<string, any[]> = {};
@@ -55,7 +133,9 @@ interface UseAgentCompletionProps {
   setActiveFileVersions: (
     versions: Record<string, number> | ((prev: Record<string, number>) => Record<string, number>)
   ) => void;
-  setActiveFile: (file: { name: string; code: string } | null) => void;
+  setActiveFile: React.Dispatch<React.SetStateAction<{ name: string; code: string } | null>>;
+  workspaceFiles?: Record<string, WorkspaceFileEntry>;
+  setWorkspaceFiles?: React.Dispatch<React.SetStateAction<Record<string, WorkspaceFileEntry>>>;
   hasVisitedRef: React.MutableRefObject<boolean>;
   abortControllerRef: React.MutableRefObject<AbortController | null>;
   sessionArtifacts: any[];
@@ -85,6 +165,8 @@ export default function useAgentCompletion({
   activeFileVersions,
   setActiveFileVersions,
   setActiveFile,
+  workspaceFiles = {},
+  setWorkspaceFiles,
   hasVisitedRef,
   abortControllerRef,
   sessionArtifacts,
@@ -454,34 +536,14 @@ export default function useAgentCompletion({
       return;
     }
 
-    let promptText = text;
-    if (editingFile) {
-      const currentFiles = computeSessionFiles(messages);
-      const matchingFile = currentFiles.find((f) => f.name === editingFile);
-      if (matchingFile && matchingFile.versions.length > 0) {
-        const fileCode = matchingFile.versions[matchingFile.versions.length - 1].code;
-        promptText = `[Editing File: ${editingFile}]\nFile Content:\n\`\`\`\n${fileCode}\n\`\`\`\n\nUser Question:\n${text}`;
-      }
-    }
-    if (comments.length > 0) {
-      const sessionFiles = computeSessionFiles(messages);
-      const commentCtx = comments
-        .map((c) => {
-          const matchingFile = sessionFiles.find((f) => f.name === c.fileName);
-          let snippet = "";
-          if (matchingFile && matchingFile.versions.length > 0) {
-            const code = matchingFile.versions[matchingFile.versions.length - 1].code;
-            const lines = code.split("\n");
-            const start = Math.max(0, c.line - 11);
-            const end = Math.min(lines.length, c.line + 10);
-            const snippetLines = lines.slice(start, end).map((l, idx) => `${start + idx + 1}: ${l}`);
-            snippet = `\n[Code Snippet around line ${c.line} of ${c.fileName}]:\n\`\`\`\n${snippetLines.join("\n")}\n\`\`\``;
-          }
-          return `[User Comment on ${c.fileName} at line ${c.line}]: "${c.text}"${snippet}`;
-        })
-        .join("\n\n");
-      promptText = `${text}\n\n---\nCode Comments Context:\n${commentCtx}`;
-    }
+    const activeEditingTarget = editingFile;
+    const promptText = buildPromptWithWorkspaceContext(
+      text,
+      activeEditingTarget,
+      comments,
+      messages,
+      workspaceFiles
+    );
 
     // Now, run the actual request flow:
     const startAgentLoop = async (actualSessionId: string, finalAtts: any[]) => {
@@ -509,7 +571,8 @@ export default function useAgentCompletion({
           initialInfo.modelId,
           selectedVariant,
           hasToolsCached,
-          buildModeRef.current === "Plan"
+          buildModeRef.current === "Plan",
+          activeEditingTarget
         );
 
         let messagesPayload = prepRes.messages;
@@ -532,8 +595,11 @@ export default function useAgentCompletion({
         let targetUrl = "/api/completions/proxy";
 
         let loopCount = 0;
-        const maxLoop = 12;
+        const maxLoop = 16;
         const accumulatedCreatedFiles: Record<string, string> = {};
+        let liveWorkspaceSnapshot: Record<string, WorkspaceFileEntry> = { ...workspaceFiles };
+        let hasTouchedWebFiles = false;
+        let previewVerifiedDirty = false;
         let lastParsedTaskXml = "";
         const controller = new AbortController();
         abortControllerRef.current = controller;
@@ -869,7 +935,87 @@ export default function useAgentCompletion({
             });
 
             currentToolCalls.forEach((tc) => applyUpdateTaskListTool(actualSessionId, tc));
-            const toolExecRes = await executeBackendTools(actualSessionId, currentToolCalls);
+
+            const backendToolCalls = currentToolCalls.filter((tc) => (tc.function?.name || tc.name) !== "verify_preview");
+            const previewToolCalls = currentToolCalls.filter((tc) => (tc.function?.name || tc.name) === "verify_preview");
+
+            const toolExecRes = backendToolCalls.length > 0
+              ? await executeBackendTools(actualSessionId, backendToolCalls)
+              : { results: [], tags: {}, created_files: {}, deleted_files: [], workspace_files: liveWorkspaceSnapshot };
+
+            if (toolExecRes.workspace_files && typeof toolExecRes.workspace_files === "object") {
+              liveWorkspaceSnapshot = { ...toolExecRes.workspace_files };
+              setWorkspaceFiles?.(liveWorkspaceSnapshot);
+            }
+
+            if (Array.isArray(toolExecRes.deleted_files) && toolExecRes.deleted_files.length > 0) {
+              for (const delName of toolExecRes.deleted_files) {
+                delete accumulatedCreatedFiles[delName];
+                finalAssistantContent = stripFileCodeFence(finalAssistantContent, delName);
+                setActiveFile((prev) => (prev && prev.name.toLowerCase() === delName.toLowerCase() ? null : prev));
+              }
+            }
+
+            const createdFiles = toolExecRes.created_files;
+            if (createdFiles && typeof createdFiles === "object") {
+              Object.assign(accumulatedCreatedFiles, createdFiles);
+              for (const [fname, fcode] of Object.entries(createdFiles)) {
+                if (!fname || typeof fcode !== "string") continue;
+                if (isRunnableWebFile(fname)) {
+                  hasTouchedWebFiles = true;
+                  previewVerifiedDirty = true;
+                }
+                finalAssistantContent = upsertFileCodeFence(finalAssistantContent, fname, fcode);
+                setActiveFile((prev) =>
+                  prev && prev.name.toLowerCase() === fname.toLowerCase()
+                    ? { name: fname, code: fcode }
+                    : prev
+                );
+              }
+            }
+
+            // Build current files map for live browser sandbox verification
+            const rawFilesMap: Record<string, string> = {};
+            for (const [k, meta] of Object.entries(liveWorkspaceSnapshot)) {
+              if (meta && typeof meta.code === "string") rawFilesMap[k] = meta.code;
+            }
+            for (const [k, codeStr] of Object.entries(accumulatedCreatedFiles)) {
+              if (typeof codeStr === "string") rawFilesMap[k] = codeStr;
+            }
+
+            for (const ptc of previewToolCalls) {
+              let entryArg = "";
+              try {
+                const parsedArgs = JSON.parse(ptc.function?.arguments || "{}");
+                entryArg = parsedArgs.entry_file || "";
+              } catch (_) {}
+              const previewCheck = await runHiddenPreviewVerification({
+                entryFile: entryArg,
+                filesMap: rawFilesMap,
+              });
+              if (previewCheck.entry_file && liveWorkspaceSnapshot[previewCheck.entry_file]) {
+                liveWorkspaceSnapshot[previewCheck.entry_file] = {
+                  ...liveWorkspaceSnapshot[previewCheck.entry_file],
+                  runtime_verified: previewCheck.runtime_verified,
+                };
+                setWorkspaceFiles?.({ ...liveWorkspaceSnapshot });
+              }
+              if (previewCheck.runtime_verified) {
+                previewVerifiedDirty = false;
+              } else {
+                previewVerifiedDirty = true;
+              }
+              toolExecRes.results.push({
+                role: "tool",
+                tool_call_id: ptc.id,
+                content: JSON.stringify(previewCheck),
+              });
+            }
+
+            // Preserve original tool_call order in messagesPayload
+            const orderedResults = currentToolCalls
+              .map((tc) => toolExecRes.results.find((r: any) => r.tool_call_id === tc.id))
+              .filter(Boolean);
 
             messagesPayload.push({
               role: "assistant",
@@ -877,7 +1023,7 @@ export default function useAgentCompletion({
               tool_calls: currentToolCalls,
             });
 
-            toolExecRes.results.forEach((r: any) => {
+            orderedResults.forEach((r: any) => {
               messagesPayload.push(r);
             });
 
@@ -890,12 +1036,15 @@ export default function useAgentCompletion({
                 const updatedSteps = steps.map((s) => {
                   const match = toolExecRes.results.find((r: any) => r.tool_call_id === s.id);
                   if (match) {
-                    const isError = match.content && match.content.startsWith("Error");
+                    let isError = match.content && match.content.startsWith("Error");
                     let parsedResults = null;
                     let items = s.items ? [...s.items] : [];
                     try {
                       if (!isError && match.content) {
                         parsedResults = JSON.parse(match.content);
+                        if (parsedResults && (parsedResults.status === "error" || parsedResults.valid === false || parsedResults.runtime_verified === false)) {
+                          isError = true;
+                        }
                         if (Array.isArray(parsedResults)) {
                           const resultItems = parsedResults.map((r: any) => ({
                             title: r.title || r.url || "",
@@ -924,7 +1073,7 @@ export default function useAgentCompletion({
               return copy;
             });
 
-            const tags = toolExecRes.tags;
+            const tags = toolExecRes.tags || {};
             if (tags.map_tag) finalAssistantContent += `\n\n${tags.map_tag}`;
             if (tags.weather_tag) finalAssistantContent += `\n\n${tags.weather_tag}`;
             if (tags.chart_tag) finalAssistantContent += `\n\n${tags.chart_tag}`;
@@ -934,21 +1083,6 @@ export default function useAgentCompletion({
                 .replace(/<Sources[\s\S]*?\/>/gi, "")
                 .trim();
               finalAssistantContent += `\n\n${tags.sources_tag}`;
-            }
-
-            // Inject created code files as fenced blocks so extractFilesFromContent picks them up
-            const createdFiles = toolExecRes.created_files;
-            if (createdFiles && typeof createdFiles === "object") {
-              Object.assign(accumulatedCreatedFiles, createdFiles);
-              for (const [fname, fcode] of Object.entries(createdFiles)) {
-                if (!fname || !fcode) continue;
-                const ext = fname.includes(".") ? fname.split(".").pop()!.toLowerCase() : "txt";
-                const langTag = ext === "html" ? "html" : ext === "css" ? "css" : ext === "py" ? "python" : ["js","jsx"].includes(ext) ? "javascript" : ["ts","tsx"].includes(ext) ? "typescript" : ext;
-                // Only inject if not already present in content
-                if (!finalAssistantContent.includes(`\`\`\`${langTag} ${fname}`)) {
-                  finalAssistantContent += `\n\n\`\`\`${langTag} ${fname}\n${fcode}\n\`\`\``;
-                }
-              }
             }
 
             // Extract Word artifacts from tool results so preview shows real content
@@ -990,12 +1124,87 @@ export default function useAgentCompletion({
               return copy;
             });
           } else {
+            // Enforced zero-console-error check before presenting generated/edited web files
+            if (hasTouchedWebFiles && previewVerifiedDirty && loopCount < maxLoop - 1) {
+              const rawFilesMap: Record<string, string> = {};
+              for (const [k, meta] of Object.entries(liveWorkspaceSnapshot)) {
+                if (meta && typeof meta.code === "string") rawFilesMap[k] = meta.code;
+              }
+              for (const [k, codeStr] of Object.entries(accumulatedCreatedFiles)) {
+                if (typeof codeStr === "string") rawFilesMap[k] = codeStr;
+              }
+
+              const gateStepId = `verify-gate-${loopCount}-${activeAssistantMsgId}`;
+              setMessages((prev) => {
+                const copy = [...prev];
+                const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
+                if (idx !== -1) {
+                  const steps = copy[idx].thinkingSteps ? [...copy[idx].thinkingSteps] : [];
+                  steps.push({
+                    id: gateStepId,
+                    label: "Verifying live browser console logs...",
+                    shortLabel: "Checking preview console...",
+                    status: "pending",
+                    type: "code",
+                    provider: "Live Sandbox",
+                    toolName: "verify_preview",
+                  });
+                  copy[idx].thinkingSteps = steps;
+                  copy[idx].status = "thinking";
+                }
+                return copy;
+              });
+
+              const gateCheck = await runHiddenPreviewVerification({ filesMap: rawFilesMap });
+              if (gateCheck.entry_file && liveWorkspaceSnapshot[gateCheck.entry_file]) {
+                liveWorkspaceSnapshot[gateCheck.entry_file] = {
+                  ...liveWorkspaceSnapshot[gateCheck.entry_file],
+                  runtime_verified: gateCheck.runtime_verified,
+                };
+                setWorkspaceFiles?.({ ...liveWorkspaceSnapshot });
+              }
+
+              setMessages((prev) => {
+                const copy = [...prev];
+                const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
+                if (idx !== -1 && copy[idx].thinkingSteps) {
+                  copy[idx].thinkingSteps = copy[idx].thinkingSteps!.map((s) =>
+                    s.id === gateStepId
+                      ? { ...s, status: gateCheck.runtime_verified ? "success" : "failed", resultContent: gateCheck }
+                      : s
+                  );
+                }
+                return copy;
+              });
+
+              if (!gateCheck.runtime_verified && gateCheck.errors.length > 0) {
+                previewVerifiedDirty = true;
+                messagesPayload.push({
+                  role: "assistant",
+                  content: currentContent || "",
+                });
+                messagesPayload.push({
+                  role: "user",
+                  content:
+                    `[AUTOMATED RUNTIME CONSOLE CHECK FAILED for ${gateCheck.entry_file} — MUST FIX BEFORE PRESENTING]\n` +
+                    `The live sandbox detected these runtime/console errors:\n- ${gateCheck.errors.join("\n- ")}\n` +
+                    `Inspect exact lines with read_code_file / search_code_files, fix every error via update_code_file, re-run verify_code_file and verify_preview until 0 errors remain, then provide your concise final response.`,
+                });
+                // Clear earlier premature final prose so final card cleanly summarizes after fixes
+                finalAssistantContent = "";
+                for (const [fn, fc] of Object.entries(accumulatedCreatedFiles)) {
+                  if (fc) finalAssistantContent = upsertFileCodeFence(finalAssistantContent, fn, fc);
+                }
+                continue;
+              }
+              previewVerifiedDirty = false;
+            }
             break;
           }
         }
 
         const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-        logAssistantResponse(actualSessionId, cleanFinalToLog, accumulatedCreatedFiles).catch((err) =>
+        logAssistantResponse(actualSessionId, cleanFinalToLog, accumulatedCreatedFiles, liveWorkspaceSnapshot).catch((err) =>
           console.error("Failed to log assistant response:", err)
         );
 
@@ -1028,6 +1237,7 @@ export default function useAgentCompletion({
         });
       } finally {
         abortControllerRef.current = null;
+        setIsStreaming(false);
       }
     };
 
@@ -1182,8 +1392,11 @@ export default function useAgentCompletion({
           let targetUrl = "/api/completions/proxy";
 
           let loopCount = 0;
-          const maxLoop = 12;
+          const maxLoop = 16;
           const accumulatedCreatedFiles: Record<string, string> = {};
+          let liveWorkspaceSnapshot: Record<string, WorkspaceFileEntry> = { ...workspaceFiles };
+          let hasTouchedWebFiles = false;
+          let previewVerifiedDirty = false;
           let lastParsedTaskXml = "";
           const controller = new AbortController();
           abortControllerRef.current = controller;
@@ -1502,7 +1715,81 @@ export default function useAgentCompletion({
 
               const actualSessionId = currentSessionId!;
               currentToolCalls.forEach((tc) => applyUpdateTaskListTool(actualSessionId, tc));
-              const toolExecRes = await executeBackendTools(actualSessionId, currentToolCalls);
+
+              const backendToolCalls = currentToolCalls.filter((tc) => (tc.function?.name || tc.name) !== "verify_preview");
+              const previewToolCalls = currentToolCalls.filter((tc) => (tc.function?.name || tc.name) === "verify_preview");
+
+              const toolExecRes = backendToolCalls.length > 0
+                ? await executeBackendTools(actualSessionId, backendToolCalls)
+                : { results: [], tags: {}, created_files: {}, deleted_files: [], workspace_files: liveWorkspaceSnapshot };
+
+              if (toolExecRes.workspace_files && typeof toolExecRes.workspace_files === "object") {
+                liveWorkspaceSnapshot = { ...toolExecRes.workspace_files };
+                setWorkspaceFiles?.(liveWorkspaceSnapshot);
+              }
+
+              if (Array.isArray(toolExecRes.deleted_files) && toolExecRes.deleted_files.length > 0) {
+                for (const delName of toolExecRes.deleted_files) {
+                  delete accumulatedCreatedFiles[delName];
+                  finalAssistantContent = stripFileCodeFence(finalAssistantContent, delName);
+                  setActiveFile((prev) => (prev && prev.name.toLowerCase() === delName.toLowerCase() ? null : prev));
+                }
+              }
+
+              const createdFiles = toolExecRes.created_files;
+              if (createdFiles && typeof createdFiles === "object") {
+                Object.assign(accumulatedCreatedFiles, createdFiles);
+                for (const [fname, fcode] of Object.entries(createdFiles)) {
+                  if (!fname || typeof fcode !== "string") continue;
+                  if (isRunnableWebFile(fname)) {
+                    hasTouchedWebFiles = true;
+                    previewVerifiedDirty = true;
+                  }
+                  finalAssistantContent = upsertFileCodeFence(finalAssistantContent, fname, fcode);
+                  setActiveFile((prev) =>
+                    prev && prev.name.toLowerCase() === fname.toLowerCase()
+                      ? { name: fname, code: fcode }
+                      : prev
+                  );
+                }
+              }
+
+              const rawFilesMap: Record<string, string> = {};
+              for (const [k, meta] of Object.entries(liveWorkspaceSnapshot)) {
+                if (meta && typeof meta.code === "string") rawFilesMap[k] = meta.code;
+              }
+              for (const [k, codeStr] of Object.entries(accumulatedCreatedFiles)) {
+                if (typeof codeStr === "string") rawFilesMap[k] = codeStr;
+              }
+
+              for (const ptc of previewToolCalls) {
+                let entryArg = "";
+                try {
+                  const parsedArgs = JSON.parse(ptc.function?.arguments || "{}");
+                  entryArg = parsedArgs.entry_file || "";
+                } catch (_) {}
+                const previewCheck = await runHiddenPreviewVerification({
+                  entryFile: entryArg,
+                  filesMap: rawFilesMap,
+                });
+                if (previewCheck.entry_file && liveWorkspaceSnapshot[previewCheck.entry_file]) {
+                  liveWorkspaceSnapshot[previewCheck.entry_file] = {
+                    ...liveWorkspaceSnapshot[previewCheck.entry_file],
+                    runtime_verified: previewCheck.runtime_verified,
+                  };
+                  setWorkspaceFiles?.({ ...liveWorkspaceSnapshot });
+                }
+                previewVerifiedDirty = !previewCheck.runtime_verified;
+                toolExecRes.results.push({
+                  role: "tool",
+                  tool_call_id: ptc.id,
+                  content: JSON.stringify(previewCheck),
+                });
+              }
+
+              const orderedResults = currentToolCalls
+                .map((tc) => toolExecRes.results.find((r: any) => r.tool_call_id === tc.id))
+                .filter(Boolean);
 
               messagesPayload.push({
                 role: "assistant",
@@ -1510,7 +1797,7 @@ export default function useAgentCompletion({
                 tool_calls: currentToolCalls,
               });
 
-              toolExecRes.results.forEach((r: any) => {
+              orderedResults.forEach((r: any) => {
                 messagesPayload.push(r);
               });
 
@@ -1523,12 +1810,15 @@ export default function useAgentCompletion({
                   const updatedSteps = steps.map((s) => {
                     const match = toolExecRes.results.find((r: any) => r.tool_call_id === s.id);
                     if (match) {
-                      const isError = match.content && match.content.startsWith("Error");
+                      let isError = match.content && match.content.startsWith("Error");
                       let parsedResults = null;
                       let items = s.items ? [...s.items] : [];
                       try {
                         if (!isError && match.content) {
                           parsedResults = JSON.parse(match.content);
+                          if (parsedResults && (parsedResults.status === "error" || parsedResults.valid === false || parsedResults.runtime_verified === false)) {
+                            isError = true;
+                          }
                           if (Array.isArray(parsedResults)) {
                             const resultItems = parsedResults.map((r: any) => ({
                               title: r.title || r.url || "",
@@ -1555,7 +1845,7 @@ export default function useAgentCompletion({
                 return copy;
               });
 
-              const tags = toolExecRes.tags;
+              const tags = toolExecRes.tags || {};
               if (tags.map_tag) finalAssistantContent += `\n\n${tags.map_tag}`;
               if (tags.weather_tag) finalAssistantContent += `\n\n${tags.weather_tag}`;
               if (tags.chart_tag) finalAssistantContent += `\n\n${tags.chart_tag}`;
@@ -1569,20 +1859,6 @@ export default function useAgentCompletion({
                   .replace(/<Sources[\s\S]*?\/>/gi, "")
                   .trim();
                 finalAssistantContent += `\n\n${tags.sources_tag}`;
-              }
-
-              // Inject created code files as fenced blocks so extractFilesFromContent picks them up
-              const createdFiles = toolExecRes.created_files;
-              if (createdFiles && typeof createdFiles === "object") {
-                Object.assign(accumulatedCreatedFiles, createdFiles);
-                for (const [fname, fcode] of Object.entries(createdFiles)) {
-                  if (!fname || !fcode) continue;
-                  const ext = fname.includes(".") ? fname.split(".").pop()!.toLowerCase() : "txt";
-                  const langTag = ext === "html" ? "html" : ext === "css" ? "css" : ext === "py" ? "python" : ["js","jsx"].includes(ext) ? "javascript" : ["ts","tsx"].includes(ext) ? "typescript" : ext;
-                  if (!finalAssistantContent.includes(`\`\`\`${langTag} ${fname}`)) {
-                    finalAssistantContent += `\n\n\`\`\`${langTag} ${fname}\n${fcode}\n\`\`\``;
-                  }
-                }
               }
 
               // Extract Word artifacts from tool results in resubmit path
@@ -1624,12 +1900,85 @@ export default function useAgentCompletion({
                 return copy;
               });
             } else {
+              if (hasTouchedWebFiles && previewVerifiedDirty && loopCount < maxLoop - 1) {
+                const rawFilesMap: Record<string, string> = {};
+                for (const [k, meta] of Object.entries(liveWorkspaceSnapshot)) {
+                  if (meta && typeof meta.code === "string") rawFilesMap[k] = meta.code;
+                }
+                for (const [k, codeStr] of Object.entries(accumulatedCreatedFiles)) {
+                  if (typeof codeStr === "string") rawFilesMap[k] = codeStr;
+                }
+
+                const gateStepId = `verify-gate-${loopCount}-${activeAssistantMsgId}`;
+                setMessages((prev) => {
+                  const copy = [...prev];
+                  const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
+                  if (idx !== -1) {
+                    const steps = copy[idx].thinkingSteps ? [...copy[idx].thinkingSteps] : [];
+                    steps.push({
+                      id: gateStepId,
+                      label: "Verifying live browser console logs...",
+                      shortLabel: "Checking preview console...",
+                      status: "pending",
+                      type: "code",
+                      provider: "Live Sandbox",
+                      toolName: "verify_preview",
+                    });
+                    copy[idx].thinkingSteps = steps;
+                    copy[idx].status = "thinking";
+                  }
+                  return copy;
+                });
+
+                const gateCheck = await runHiddenPreviewVerification({ filesMap: rawFilesMap });
+                if (gateCheck.entry_file && liveWorkspaceSnapshot[gateCheck.entry_file]) {
+                  liveWorkspaceSnapshot[gateCheck.entry_file] = {
+                    ...liveWorkspaceSnapshot[gateCheck.entry_file],
+                    runtime_verified: gateCheck.runtime_verified,
+                  };
+                  setWorkspaceFiles?.({ ...liveWorkspaceSnapshot });
+                }
+
+                setMessages((prev) => {
+                  const copy = [...prev];
+                  const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
+                  if (idx !== -1 && copy[idx].thinkingSteps) {
+                    copy[idx].thinkingSteps = copy[idx].thinkingSteps!.map((s) =>
+                      s.id === gateStepId
+                        ? { ...s, status: gateCheck.runtime_verified ? "success" : "failed", resultContent: gateCheck }
+                        : s
+                    );
+                  }
+                  return copy;
+                });
+
+                if (!gateCheck.runtime_verified && gateCheck.errors.length > 0) {
+                  previewVerifiedDirty = true;
+                  messagesPayload.push({
+                    role: "assistant",
+                    content: currentContent || "",
+                  });
+                  messagesPayload.push({
+                    role: "user",
+                    content:
+                      `[AUTOMATED RUNTIME CONSOLE CHECK FAILED for ${gateCheck.entry_file} — MUST FIX BEFORE PRESENTING]\n` +
+                      `The live sandbox detected these runtime/console errors:\n- ${gateCheck.errors.join("\n- ")}\n` +
+                      `Inspect exact lines with read_code_file / search_code_files, fix every error via update_code_file, re-run verify_code_file and verify_preview until 0 errors remain, then provide your concise final response.`,
+                  });
+                  finalAssistantContent = "";
+                  for (const [fn, fc] of Object.entries(accumulatedCreatedFiles)) {
+                    if (fc) finalAssistantContent = upsertFileCodeFence(finalAssistantContent, fn, fc);
+                  }
+                  continue;
+                }
+                previewVerifiedDirty = false;
+              }
               break;
             }
           }
 
           const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-          logAssistantResponse(currentSessionId!, cleanFinalToLog, accumulatedCreatedFiles).catch((err) =>
+          logAssistantResponse(currentSessionId!, cleanFinalToLog, accumulatedCreatedFiles, liveWorkspaceSnapshot).catch((err) =>
             console.error("Failed to log assistant response:", err)
           );
 

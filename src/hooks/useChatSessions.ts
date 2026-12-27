@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
-import { Message } from "@/lib/chatHelpers";
+import { Message, WorkspaceFileEntry } from "@/lib/chatHelpers";
 import {
   fetchSessions,
   fetchSessionMessages,
@@ -44,6 +44,7 @@ export default function useChatSessions({
   const [chatTitle, setChatTitle] = useState("Greeting");
   const [messages, setMessages] = useState<Message[]>([]);
   const [messagesCache, setMessagesCache] = useState<{ [sessionId: string]: Message[] }>({});
+  const [workspaceFiles, setWorkspaceFiles] = useState<Record<string, WorkspaceFileEntry>>({});
   const [isSessionLoading, setIsSessionLoading] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<"connected" | "connecting" | "disconnected">("disconnected");
   const [contextPercent, setContextPercent] = useState(0);
@@ -296,7 +297,7 @@ export default function useChatSessions({
     }
 
     try {
-      const { messages: history, contextPercent: loadedPercent } =
+      const { messages: history, workspaceFiles: loadedWsFiles, contextPercent: loadedPercent } =
         await fetchSessionMessages(sessionId);
       const mapped = history.map((m: any) => ({
         id: m.id,
@@ -309,6 +310,7 @@ export default function useChatSessions({
       setCurrentSessionId((prevId) => {
         if (prevId === sessionId) {
           setMessages(mapped);
+          setWorkspaceFiles(loadedWsFiles || {});
           setContextPercent(loadedPercent);
           setTimeout(scrollToBottom, 50);
         }
@@ -377,6 +379,8 @@ export default function useChatSessions({
     setChatTitle,
     messages,
     setMessages,
+    workspaceFiles,
+    setWorkspaceFiles,
     isSessionLoading,
     setIsSessionLoading,
     connectionStatus,

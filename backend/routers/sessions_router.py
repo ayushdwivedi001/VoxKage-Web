@@ -13,7 +13,8 @@ from database import (
     list_sessions, create_session, get_session, get_session_messages,
     delete_session, update_session_name, toggle_session_star, log_message,
     edit_message_and_truncate, log_message_feedback_db,
-    clone_session_for_user, get_user_settings_profile, save_user_settings_profile
+    clone_session_for_user, get_user_settings_profile, save_user_settings_profile,
+    get_session_workspace, save_session_workspace
 )
 from config import calculate_context_percent, manager
 from models_schemas import (
@@ -76,6 +77,7 @@ def get_shared_session(session_id: str, share_token: str = Query(..., min_length
     owner = payload["owner"]
     session = get_session(session_id, owner)
     messages = get_session_messages(session_id)
+    workspace = get_session_workspace(session_id, owner)
     percent = calculate_context_percent(messages)
     sanitized_session = {
         "id": session.get("id"),
@@ -85,6 +87,7 @@ def get_shared_session(session_id: str, share_token: str = Query(..., min_length
     return {
         "session": sanitized_session,
         "messages": messages,
+        "workspace_files": workspace.get("files") or {},
         "context_percent": percent,
         "shared": True,
     }
@@ -129,8 +132,14 @@ def clone_shared_session(body: dict, user: str = Depends(get_current_user)):
 def get_single_session(session_id: str, user: str = Depends(get_current_user)):
     session = get_session(session_id, user)
     messages = get_session_messages(session_id)
+    workspace = get_session_workspace(session_id, user)
     percent = calculate_context_percent(messages)
-    return {"session": session, "messages": messages, "context_percent": percent}
+    return {
+        "session": session,
+        "messages": messages,
+        "workspace_files": workspace.get("files") or {},
+        "context_percent": percent
+    }
 
 
 @router.post("/sessions/{session_id}/upload")
@@ -299,10 +308,14 @@ async def prepare_agent_payload(
         from database import get_user_settings_profile
         return await asyncio.to_thread(get_user_settings_profile, user)
 
-    messages_history, soul_context, profile = await asyncio.gather(
+    async def fetch_workspace():
+        return await asyncio.to_thread(get_session_workspace, session_id, user)
+
+    messages_history, soul_context, profile, workspace = await asyncio.gather(
         fetch_history(),
         fetch_soul(),
-        fetch_profile()
+        fetch_profile(),
+        fetch_workspace()
     )
 
     asyncio.create_task(asyncio.to_thread(log_message, session_id, "user", db_content))
@@ -357,9 +370,29 @@ async def prepare_agent_payload(
         except Exception as e:
             print(f"[-] Failed to get MCP info/tools for /prepare: {e}")
 
+    ws_files = workspace.get("files") or {}
+    workspace_context = ""
+    if ws_files or req.editing_file:
+        ws_lines = ["\n--- LOCKED SESSION CODEBASE WORKSPACE ---"]
+        if ws_files:
+            ws_lines.append("These files are permanently saved in this chat session. Use list_code_files / read_code_file / search_code_files / update_code_file / rename_code_file / delete_code_file instead of recreating them:")
+            for fn, meta in ws_files.items():
+                code_str = meta.get("code") or ""
+                line_count = len(code_str.splitlines())
+                ver = meta.get("version", 1)
+                v_syntax = "syntax-ok" if meta.get("verified") else "unverified"
+                v_runtime = "preview-ok" if meta.get("runtime_verified") else "preview-pending"
+                ws_lines.append(f"- {fn} ({line_count} lines, v{ver}, {v_syntax}, {v_runtime})")
+        else:
+            ws_lines.append("Workspace currently has no files yet.")
+        if req.editing_file:
+            ws_lines.append(f"ACTIVE EDIT TARGET SELECTED BY USER: {req.editing_file}. Modify this file (and any linked CSS/JS files cleanly), then verify syntax & preview before finishing.")
+        workspace_context = "\n".join(ws_lines) + "\n"
+
     system_prompt += (
         f"\n\n--- DYNAMIC SESSION CONTEXT ---\n"
         f"The current local date and time is {current_time_str}. Use this exact timestamp when answering any queries. Never guess the time.\n"
+        f"{workspace_context}"
         f"{mcp_info}"
         f"--- USER SOUL PROFILE MEMORIES ---\n{soul_context}\n\n"
     )
@@ -423,6 +456,7 @@ async def execute_agent_tools(
     user: str = Depends(get_current_user)
 ):
     from agent_loop import execute_tool_call_v2
+    workspace = await asyncio.to_thread(get_session_workspace, session_id, user)
     tool_context = {
         "web_search_called": False,
         "consulted_sources": [],
@@ -432,7 +466,9 @@ async def execute_agent_tools(
         "flow_tag": None,
         "chemistry_tag": None,
         "timeline_tag": None,
-        "calculator_tag": None
+        "calculator_tag": None,
+        "workspace": workspace,
+        "_workspace_lock": asyncio.Lock(),
     }
 
     tasks = [
@@ -492,11 +528,15 @@ async def execute_agent_tools(
     }
 
     created_files = tool_context.get("created_files", {})
+    deleted_files = tool_context.get("deleted_files", [])
+    final_ws_files = (tool_context.get("workspace") or {}).get("files") or {}
 
     return {
         "results": response_list,
         "tags": tags,
-        "created_files": created_files
+        "created_files": created_files,
+        "deleted_files": deleted_files,
+        "workspace_files": final_ws_files
     }
 
 
@@ -506,6 +546,7 @@ async def log_agent_response(
     req: LogAssistantResponseRequest,
     user: str = Depends(get_current_user)
 ):
+    import re
     final_content = req.content or ""
     if req.created_files and isinstance(req.created_files, dict):
         for fname, fcode in req.created_files.items():
@@ -514,8 +555,26 @@ async def log_agent_response(
             ext = fname.split(".")[-1].lower() if "." in fname else "txt"
             lang_tag = "html" if ext == "html" else "css" if ext == "css" else "python" if ext == "py" else "javascript" if ext in ["js", "jsx"] else "typescript" if ext in ["ts", "tsx"] else ext
             code_block_header = f"```{lang_tag} {fname}"
-            if code_block_header not in final_content:
-                final_content += f"\n\n{code_block_header}\n{fcode}\n```"
+            replacement_block = f"{code_block_header}\n{fcode}\n```"
+            existing_pattern = re.compile(rf"```{re.escape(lang_tag)}\s+{re.escape(fname)}\r?\n[\s\S]*?```")
+            if existing_pattern.search(final_content):
+                final_content = existing_pattern.sub(lambda _: replacement_block, final_content, count=1)
+            else:
+                final_content += f"\n\n{replacement_block}"
+
+    if req.workspace_snapshot and isinstance(req.workspace_snapshot, dict):
+        try:
+            ws = await asyncio.to_thread(get_session_workspace, session_id, user)
+            ws_files = ws.setdefault("files", {})
+            for fn, meta in req.workspace_snapshot.items():
+                if fn in ws_files and isinstance(meta, dict):
+                    if "runtime_verified" in meta:
+                        ws_files[fn]["runtime_verified"] = bool(meta["runtime_verified"])
+                    if "verified" in meta:
+                        ws_files[fn]["verified"] = bool(meta["verified"])
+            await asyncio.to_thread(save_session_workspace, session_id, ws, user)
+        except Exception as e:
+            print(f"[-] Workspace snapshot sync warning: {e}")
 
     asyncio.create_task(asyncio.to_thread(log_message, session_id, "assistant", final_content))
     return {"status": "success"}

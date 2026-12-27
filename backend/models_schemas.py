@@ -78,6 +78,7 @@ class PreparePayloadRequest(BaseModel):
     client_time: Optional[str] = None
     skip_tools: Optional[bool] = False
     plan_mode: Optional[bool] = False
+    editing_file: Optional[str] = None
 
 
 class ExecuteToolsRequest(BaseModel):
@@ -87,6 +88,7 @@ class ExecuteToolsRequest(BaseModel):
 class LogAssistantResponseRequest(BaseModel):
     content: str
     created_files: Optional[dict] = None
+    workspace_snapshot: Optional[dict] = None
 
 
 class EditMessageRequest(BaseModel):

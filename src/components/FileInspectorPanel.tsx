@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { Copy, Maximize2, Minimize2, Check, X, MessageSquare, Eye, Code, Terminal, RotateCw, ArrowLeft, Sliders } from "lucide-react";
 import WordDocumentViewer from "@/components/WordDocumentViewer";
+import { buildPreviewSrcDoc } from "@/lib/previewSandbox";
 import Prism from "prismjs";
 import "prismjs/components/prism-python";
 import "prismjs/components/prism-javascript";
@@ -240,10 +241,10 @@ export default function FileInspectorPanel({
     }
   }, [jumpToLine, mode]);
 
-  // Capture Iframe Logs
+  // Capture Iframe Logs (ignoring isolated background verification runs that carry a runId)
   useEffect(() => {
     const handleLogMessage = (e: MessageEvent) => {
-      if (e.data) {
+      if (e.data && !e.data.runId) {
         if (e.data.type === "PREVIEW_LOG") {
           const logTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
           setConsoleLogs((prev) => [
@@ -252,12 +253,26 @@ export default function FileInspectorPanel({
           ]);
         } else if (e.data.type === "PREVIEW_NAVIGATE" && onNavigateFile) {
           onNavigateFile(e.data.fileName);
+        } else if (e.data.type === "PREVIEW_NAVIGATE_HREF" && onNavigateFile && e.data.href) {
+          const cleanHref = String(e.data.href).split("#")[0].split("?")[0].replace(/^\/+/, "").toLowerCase();
+          const matched = sessionFiles.find((sf) => sf.name.toLowerCase() === cleanHref);
+          if (matched) {
+            onNavigateFile(matched.name);
+          }
         }
       }
     };
     window.addEventListener("message", handleLogMessage);
     return () => window.removeEventListener("message", handleLogMessage);
-  }, [onNavigateFile]);
+  }, [onNavigateFile, sessionFiles]);
+
+  // Reset console logs & refresh preview cleanly when inspected file content updates
+  useEffect(() => {
+    if (mode === "preview") {
+      setConsoleLogs([]);
+      setReloadKey((prev) => prev + 1);
+    }
+  }, [code, fileName, mode]);
 
   // Auto-scroll logs terminal
   useEffect(() => {
@@ -315,330 +330,12 @@ export default function FileInspectorPanel({
     setActiveCommentLine(null);
   };
 
-  // Compile Dynamic Multi-File HTML Document URL
-  const generatePreviewSrcDoc = () => {
-    const virtualFilesMap: Record<string, { content: string }> = {};
-    
-    // Add all files from current session workspace
-    sessionFiles.forEach((sf) => {
-      if (sf.versions && sf.versions.length > 0) {
-        virtualFilesMap[sf.name] = { content: sf.versions[sf.versions.length - 1].code };
-      }
-    });
-
-    // Overwrite/Inject the active changes in progress
-    virtualFilesMap[fileName] = { content: code };
-
-    const filesJson = JSON.stringify(virtualFilesMap).replace(/<\/script>/gi, "<\\/script>");
-
-    const isHtml = fileName.toLowerCase().endsWith(".html");
-
-    // If it's a standalone HTML file, we use its content as the base document
-    // otherwise we use a default mount target document.
-    let baseHtmlTemplate = "";
-    if (isHtml) {
-      baseHtmlTemplate = code;
-    } else {
-      // Find any HTML file in session to use as base, or fall back to default
-      const sessionHtml = Object.keys(virtualFilesMap).find(k => k.toLowerCase().endsWith(".html"));
-      if (sessionHtml) {
-        baseHtmlTemplate = virtualFilesMap[sessionHtml].content;
-      } else {
-        baseHtmlTemplate = `
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>VoxKage Sandbox Preview</title>
-</head>
-<body class="bg-zinc-950 text-zinc-100 min-h-screen overflow-x-hidden">
-  <div id="root"></div>
-</body>
-</html>
-        `;
-      }
-    }
-
-    // Now, we inject our console routing, CDN links, and virtual compiler right inside the base HTML template
-    // We insert it right before the closing </head> tag, or at the start of the body/head.
-    const consoleAndCompilerScript = `
-  <!-- Load Babel Standalone CDN -->
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <!-- Load Tailwind Play CDN for premium responsive layouts -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            canvas: "#faf9f5",
-            ink: "#141413",
-            primary: "#cc785c",
-            hairline: "#e6dfd8",
-            primaryActive: "#a9583e"
-          }
-        }
-      }
-    }
-  </script>
-  <!-- Import Map -->
-  <script type="importmap">
-    {
-      "imports": {
-        "react": "https://esm.sh/react@18.2.0?dev",
-        "react-dom": "https://esm.sh/react-dom@18.2.0?dev",
-        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client?dev",
-        "lucide-react": "https://esm.sh/lucide-react@0.400.0"
-      }
-    }
-  </script>
-  <script>
-    // Console log routing hook
-    const sendLog = (type, data) => {
-      window.parent.postMessage({ type: "PREVIEW_LOG", logType: type, data }, "*");
-    };
-
-    const _log = console.log;
-    const _error = console.error;
-    const _warn = console.warn;
-
-    console.log = (...args) => {
-      sendLog("log", args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(" "));
-      _log.apply(console, args);
-    };
-    console.error = (...args) => {
-      sendLog("error", args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(" "));
-      _error.apply(console, args);
-    };
-    console.warn = (...args) => {
-      sendLog("warn", args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(" "));
-      _warn.apply(console, args);
-    };
-
-    window.onerror = (message, source, lineno, colno, error) => {
-      const errStr = message + " at line " + lineno + ":" + colno;
-      sendLog("error", errStr);
-
-      const root = document.getElementById("root") || document.body;
-      if (root) {
-        root.innerHTML = \`
-          <div style="background-color: rgba(220, 38, 38, 0.1); border: 1px solid rgba(220, 38, 38, 0.3); padding: 1.25rem; border-radius: 8px; font-family: monospace; color: #f87171; margin: 1rem; max-width: 100%;">
-            <div style="font-weight: bold; margin-bottom: 0.5rem; display: flex; align-items: center; gap: 0.5rem;">
-              <span style="font-size: 1.25rem;">⚠️</span> Runtime Error
-            </div>
-            <pre style="white-space: pre-wrap; margin: 0; font-size: 0.85rem; line-height: 1.5;">\${message}\\n\\nStack:\\n\${error ? error.stack : 'No stack trace available'}</pre>
-          </div>
-        \`;
-      }
-      return true;
-    };
-
-    // Intercept clicks on anchor links to prevent breaking parent container routing
-    document.addEventListener("click", (e) => {
-      const link = e.target.closest("a");
-      if (link) {
-        const href = link.getAttribute("href");
-        if (href) {
-          // 1. Same-page hash anchor routing
-          if (href.startsWith("#") || href.startsWith("/#") || href.includes("#")) {
-            e.preventDefault();
-            const parts = href.split("#");
-            const targetId = parts[parts.length - 1];
-            if (targetId) {
-              const targetEl = document.getElementById(targetId) || document.querySelector('[name="' + targetId + '"]');
-              if (targetEl) {
-                targetEl.scrollIntoView({ behavior: "smooth" });
-                return;
-              }
-            }
-          }
-          
-          // 2. Relative page routing or localhost page routing
-          const isRelative = !href.includes("://");
-          const isSameHost = href.includes(window.location.host);
-          if (isRelative || isSameHost) {
-            e.preventDefault();
-            sendLog("info", "[Navigation Intercepted] Prevented redirect to: " + href);
-            
-            const cleanPath = href.split("#")[0].split("?")[0];
-            const resolvedPath = resolvePath("${fileName}", cleanPath);
-            const fileKey = Object.keys(files).find(k => k.toLowerCase() === resolvedPath.toLowerCase());
-            if (fileKey) {
-              sendLog("info", "Loading page: " + fileKey);
-              window.parent.postMessage({ type: "PREVIEW_NAVIGATE", fileName: fileKey }, "*");
-            }
-          }
-        }
-      }
-    });
-  </script>
-
-  <script type="module">
-    const files = ${filesJson};
-    
-    sendLog("info", "Compiling virtual file workspace...");
-    
-    const blobUrls = {};
-
-    const resolvePath = (base, relative) => {
-      const baseParts = base.split('/').slice(0, -1);
-      const relativeParts = relative.split('/');
-      for (const part of relativeParts) {
-        if (part === '..') baseParts.pop();
-        else if (part !== '.' && part !== '') baseParts.push(part);
-      }
-      return baseParts.join('/');
-    };
-
-    const compileModule = (path) => {
-      if (blobUrls[path]) return blobUrls[path];
-      
-      const fileKey = Object.keys(files).find(k => 
-        k.toLowerCase() === path.toLowerCase() || 
-        k.toLowerCase() === (path + '.tsx').toLowerCase() || 
-        k.toLowerCase() === (path + '.ts').toLowerCase() || 
-        k.toLowerCase() === (path + '.jsx').toLowerCase() || 
-        k.toLowerCase() === (path + '.js').toLowerCase() ||
-        k.toLowerCase() === (path + '.css').toLowerCase()
-      );
-      
-      const file = files[fileKey];
-      if (!file) {
-        throw new Error("Module not found: " + path);
-      }
-      
-      let blobCode = "";
-
-      if (fileKey.toLowerCase().endsWith(".css")) {
-        const escapedCss = file.content
-          .split('\\\\').join('\\\\\\\\')
-          .split("'").join("\\\\'")
-          .split('\\n').join('\\\\n')
-          .split('\\r').join('\\\\r');
-        blobCode = "const style = document.createElement('style'); style.textContent = '" + escapedCss + "'; document.head.appendChild(style); export default {};";
-      } else {
-        let transpiled = "";
-        try {
-          transpiled = Babel.transform(file.content, {
-            presets: [
-              ["typescript", { allExtensions: true, isTSX: true }],
-              "react"
-            ],
-            filename: path
-          }).code;
-        } catch (err) {
-          sendLog("error", "Transpile Error in " + path + ": " + err.message);
-          throw err;
-        }
-        
-        // Resolve relative modules in generated code to dynamic Blobs
-        blobCode = transpiled.replace(/(from\\s+['"])(\\.\\.?\\/[^'"]+)(['"])/g, (match, p1, p2, p3) => {
-          const resolvedPath = resolvePath(path, p2);
-          const resolvedBlob = compileModule(resolvedPath);
-          return p1 + resolvedBlob + p3;
-        });
-      }
-      
-      const blob = new Blob([blobCode], { type: "application/javascript" });
-      const blobUrl = URL.createObjectURL(blob);
-      blobUrls[path] = blobUrl;
-      return blobUrl;
-    };
-
-    try {
-      // 1. Transpile all JS modules
-      Object.keys(files).forEach(path => {
-        if (path.endsWith('.js') || path.endsWith('.jsx') || path.endsWith('.ts') || path.endsWith('.tsx')) {
-          compileModule(path);
-        }
-      });
-
-      // 2. Intercept relative scripts in base HTML
-      document.querySelectorAll("script").forEach(script => {
-        const src = script.getAttribute("src");
-        if (src && (src.startsWith(".") || !src.includes("://"))) {
-          const resolvedPath = resolvePath("${fileName}", src);
-          const blobUrl = blobUrls[resolvedPath];
-          if (blobUrl) {
-            const newScript = document.createElement("script");
-            newScript.type = "module";
-            newScript.src = blobUrl;
-            script.parentNode.replaceChild(newScript, script);
-          }
-        }
-      });
-
-      // 3. Intercept relative styles in base HTML
-      document.querySelectorAll("link[rel='stylesheet']").forEach(link => {
-        const href = link.getAttribute("href");
-        if (href && (href.startsWith(".") || !href.includes("://"))) {
-          const resolvedPath = resolvePath("${fileName}", href);
-          const fileKey = Object.keys(files).find(k => k.toLowerCase() === resolvedPath.toLowerCase());
-          if (fileKey && files[fileKey]) {
-            const style = document.createElement("style");
-            style.textContent = files[fileKey].content;
-            link.parentNode.replaceChild(style, link);
-          }
-        }
-      });
-      
-      // 4. Resolve React Component Mount if active file is a React file and no script is mounting it
-      const isReactActive = ${!isHtml};
-      if (isReactActive) {
-        let entryKey = Object.keys(blobUrls).find(k => {
-          const lk = k.toLowerCase();
-          return lk === 'app.tsx' || lk === 'app.jsx' || lk === 'index.tsx' || lk === 'index.jsx' || lk === 'index.js' ||
-                 lk.endsWith('/app.tsx') || lk.endsWith('/app.jsx') || lk.endsWith('/index.tsx') || lk.endsWith('/index.jsx') || lk.endsWith('/index.js');
-        });
-        
-        if (!entryKey && (fileName.endsWith('.jsx') || fileName.endsWith('.tsx') || fileName.endsWith('.js') || fileName.endsWith('.ts'))) {
-          entryKey = Object.keys(blobUrls).find(k => k.toLowerCase() === fileName.toLowerCase());
-        }
-        
-        if (entryKey) {
-          sendLog("info", "Mounting entry component: " + entryKey);
-          const entryUrl = blobUrls[entryKey];
-          const entryScript = document.createElement("script");
-          entryScript.type = "module";
-          entryScript.textContent = \`
-            import React from 'react';
-            import ReactDOM from 'react-dom/client';
-            import App from '\\\${entryUrl}';
-            
-            const rootEl = document.getElementById('root');
-            if (rootEl) {
-              const root = ReactDOM.createRoot(rootEl);
-              root.render(React.createElement(App));
-            }
-          \`;
-          document.body.appendChild(entryScript);
-          sendLog("info", "Sandbox build complete. Live hot-reload active.");
-        } else {
-          sendLog("error", "No mountable React entry file (.tsx, .jsx, .html) found in project.");
-        }
-      }
-    } catch (err) {
-      sendLog("error", "Build Failed: " + err.message);
-    }
-  </script>
-    `;
-
-    // Inject console and compiler script inside the head of baseHtmlTemplate
-    let finalHtml = baseHtmlTemplate;
-    if (finalHtml.includes("</head>")) {
-      finalHtml = finalHtml.replace("</head>", consoleAndCompilerScript + "</head>");
-    } else if (finalHtml.includes("<head>")) {
-      finalHtml = finalHtml.replace("<head>", "<head>" + consoleAndCompilerScript);
-    } else {
-      finalHtml = consoleAndCompilerScript + finalHtml;
-    }
-
-    return finalHtml;
-  };
-
-  const srcDoc = generatePreviewSrcDoc();
+  const srcDoc = buildPreviewSrcDoc({
+    fileName,
+    code,
+    sessionFiles,
+    verifyMode: false,
+  });
 
   return (
     <div 

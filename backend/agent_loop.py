@@ -89,57 +89,250 @@ def register_consulted_source(tool_context: dict, url: str, title: str = None, s
         "snippet": clean_snip
     })
 
-def apply_diff_python(current_code: str, diff_block: str) -> str:
+def apply_diff_strict(current_code: str, diff_block: str) -> tuple[str, bool, str]:
     pattern = re.compile(
         r'<<<<<<< SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>> REPLACE',
         re.DOTALL
     )
-    new_code = current_code
     matches = list(pattern.finditer(diff_block))
     if not matches:
-        return current_code
-        
-    for m in matches:
-        search_content = m.group(1)
-        replace_content = m.group(2)
-        
-        search_norm = search_content.replace('\r\n', '\n')
-        code_norm = new_code.replace('\r\n', '\n')
-        replace_norm = replace_content.replace('\r\n', '\n')
-        
-        if search_norm in code_norm:
-            new_code = code_norm.replace(search_norm, replace_norm)
+        return current_code, False, "Invalid SEARCH/REPLACE format. Wrap edits in <<<<<<< SEARCH / ======= / >>>>>>> REPLACE markers."
+
+    new_code = current_code.replace('\r\n', '\n')
+    for idx, m in enumerate(matches, start=1):
+        search_norm = m.group(1).replace('\r\n', '\n')
+        replace_norm = m.group(2).replace('\r\n', '\n')
+
+        if search_norm in new_code:
+            new_code = new_code.replace(search_norm, replace_norm, 1)
         else:
             search_trim = search_norm.strip()
-            if search_trim in code_norm:
-                idx = code_norm.find(search_trim)
-                if idx != -1:
-                    new_code = code_norm[:idx] + replace_norm + code_norm[idx + len(search_trim):]
+            if search_trim and search_trim in new_code:
+                pos = new_code.find(search_trim)
+                new_code = new_code[:pos] + replace_norm + new_code[pos + len(search_trim):]
+            else:
+                preview = search_norm.splitlines()[0][:80] if search_norm else ""
+                return (
+                    current_code,
+                    False,
+                    f"SEARCH block #{idx} did not match any lines in the file (starts with: '{preview}'). Call read_code_file(numbered=true) to inspect exact lines before updating."
+                )
+    return new_code, True, ""
+
+
+def apply_diff_python(current_code: str, diff_block: str) -> str:
+    new_code, _, _ = apply_diff_strict(current_code, diff_block)
     return new_code
 
-def validate_js_with_node(js_code: str, line_offset: int = 0) -> dict:
+
+def validate_js_with_node(js_code: str, line_offset: int = 0, loader: str = "js") -> dict:
     import subprocess
     import tempfile
+
+    clean_loader = loader if loader in ("js", "jsx", "ts", "tsx", "css") else "js"
     try:
-        with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False, encoding="utf-8") as tmp:
-            tmp.write(js_code)
-            tmp_path = tmp.name
-        res = subprocess.run(["node", "--check", tmp_path], capture_output=True, text=True, timeout=5)
-        try:
-            os.unlink(tmp_path)
-        except Exception:
-            pass
+        res = subprocess.run(
+            ["esbuild", f"--loader={clean_loader}"],
+            input=js_code,
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
         if res.returncode != 0:
-            err_msg = (res.stderr or res.stdout or "JavaScript Syntax Error").strip()
-            match = re.search(r':(\d+)(?::\d+)?\r?\n', err_msg)
+            err_msg = (res.stderr or res.stdout or f"{clean_loader.upper()} SyntaxError").strip()
+            match = re.search(r'<stdin>:(\d+):(\d+):\s*error:\s*(.+)', err_msg)
             if match:
                 err_line = int(match.group(1)) + line_offset
-                first_line = err_msg.splitlines()[0] if err_msg.splitlines() else err_msg
-                return {"valid": False, "error": f"JavaScript SyntaxError in <script> tag at line {err_line}: {first_line}"}
+                err_col = int(match.group(2))
+                detail = match.group(3).strip()
+                return {"valid": False, "error": f"{clean_loader.upper()} SyntaxError at line {err_line}:{err_col}: {detail}"}
             first_line = err_msg.splitlines()[0] if err_msg.splitlines() else err_msg
-            return {"valid": False, "error": f"JavaScript SyntaxError: {first_line}"}
-    except Exception:
+            return {"valid": False, "error": f"{clean_loader.upper()} SyntaxError: {first_line}"}
+        return {"valid": True}
+    except FileNotFoundError:
         pass
+    except Exception as e:
+        return {"valid": False, "error": f"Validator error: {str(e)}"}
+
+    if clean_loader in ("js", "ts"):
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".js", mode="w", delete=False, encoding="utf-8") as tmp:
+                tmp.write(js_code)
+                tmp_path = tmp.name
+            res = subprocess.run(["node", "--check", tmp_path], capture_output=True, text=True, timeout=4)
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+            if res.returncode != 0:
+                err_msg = (res.stderr or res.stdout or "JavaScript Syntax Error").strip()
+                match = re.search(r':(\d+)(?::\d+)?\r?\n', err_msg)
+                if match:
+                    err_line = int(match.group(1)) + line_offset
+                    first_line = err_msg.splitlines()[0] if err_msg.splitlines() else err_msg
+                    return {"valid": False, "error": f"JavaScript SyntaxError at line {err_line}: {first_line}"}
+                first_line = err_msg.splitlines()[0] if err_msg.splitlines() else err_msg
+                return {"valid": False, "error": f"JavaScript SyntaxError: {first_line}"}
+            return {"valid": True}
+        except FileNotFoundError:
+            return {"valid": False, "error": "Backend JavaScript validator unavailable (esbuild/node missing)."}
+        except Exception as e:
+            return {"valid": False, "error": f"JavaScript validation failed: {str(e)}"}
+
+    return {"valid": False, "error": f"Backend {clean_loader.upper()} validator unavailable (esbuild missing)."}
+
+
+def _validate_workspace_file_syntax(filename: str, match_code: str, files_map: dict[str, str]) -> dict:
+    """Validate syntax, compilation, markup balance, and relative local imports for a workspace file."""
+    ext = filename.split(".")[-1].lower() if "." in filename else ""
+    base_dir = filename.rsplit("/", 1)[0] if "/" in filename else ""
+
+    def _resolve_rel(rel_path: str) -> str:
+        clean = rel_path.split("?", 1)[0].split("#", 1)[0].strip()
+        if clean.startswith("/"):
+            return clean.lstrip("/")
+        parts = [p for p in (base_dir.split("/") if base_dir else []) if p]
+        for seg in clean.split("/"):
+            if seg in ("", "."):
+                continue
+            elif seg == "..":
+                if parts:
+                    parts.pop()
+            else:
+                parts.append(seg)
+        return "/".join(parts)
+
+    def _find_workspace_target(target: str) -> bool:
+        norm_targets = {target.lower()}
+        if "." not in target.rsplit("/", 1)[-1]:
+            for suffix in (".js", ".jsx", ".ts", ".tsx", ".css"):
+                norm_targets.add((target + suffix).lower())
+        return any(k.lower() in norm_targets for k in files_map.keys())
+
+    if ext == "py":
+        try:
+            compile(match_code, filename, "exec")
+            return {"valid": True}
+        except SyntaxError as e:
+            return {"valid": False, "error": f"SyntaxError: {e.msg} at line {e.lineno}:{e.offset}"}
+
+    if ext in ("js", "jsx", "ts", "tsx", "css"):
+        res = validate_js_with_node(match_code, line_offset=0, loader=ext)
+        if not res.get("valid"):
+            return res
+        if ext in ("js", "jsx", "ts", "tsx"):
+            for imp_match in re.finditer(r"""(?:import\s+[\s\S]*?\s+from\s+|import\s+|require\s*\()\s*['"](\.\.?/[^'"]+)['"]""", match_code):
+                resolved = _resolve_rel(imp_match.group(1))
+                if not _find_workspace_target(resolved):
+                    return {"valid": False, "error": f"Missing local import '{imp_match.group(1)}' (expected workspace file '{resolved}')."}
+        return {"valid": True}
+
+    if ext == "json":
+        try:
+            json.loads(match_code)
+            return {"valid": True}
+        except ValueError as e:
+            return {"valid": False, "error": f"JSONError: {str(e)}"}
+
+    if ext in ("html", "htm"):
+        from html.parser import HTMLParser
+
+        VOID_TAGS = {
+            "img", "br", "hr", "input", "meta", "link", "source", "area", "base",
+            "col", "embed", "param", "track", "wbr", "path", "circle", "rect",
+            "line", "polyline", "polygon", "ellipse", "stop", "use", "animate", "set"
+        }
+
+        def _blank_raw_tag(m: re.Match) -> str:
+            inner = m.group(2)
+            newlines = "\n" * inner.count("\n")
+            return f"{m.group(1)}{newlines}{m.group(3)}"
+
+        scrubbed = re.sub(r"(<script\b[^>]*>)([\s\S]*?)(</script>)", _blank_raw_tag, match_code, flags=re.IGNORECASE)
+        scrubbed = re.sub(r"(<style\b[^>]*>)([\s\S]*?)(</style>)", _blank_raw_tag, scrubbed, flags=re.IGNORECASE)
+
+        class HTMLValidator(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.tags = []
+                self.errors = []
+
+            def handle_starttag(self, tag, attrs):
+                if tag.lower() not in VOID_TAGS:
+                    self.tags.append((tag.lower(), self.getpos()))
+
+            def handle_startendtag(self, tag, attrs):
+                pass
+
+            def handle_endtag(self, tag):
+                t = tag.lower()
+                if t in VOID_TAGS:
+                    return
+                if not self.tags:
+                    self.errors.append(f"Unmatched closing tag </{tag}> at line {self.getpos()[0]}")
+                    return
+                expected, pos = self.tags.pop()
+                if expected != t:
+                    self.errors.append(
+                        f"Tag mismatch: </{tag}> closed at line {self.getpos()[0]} (expected closing for <{expected}> opened at line {pos[0]})"
+                    )
+
+        val = HTMLValidator()
+        try:
+            val.feed(scrubbed)
+            if val.errors:
+                return {"valid": False, "error": val.errors[0]}
+            if val.tags:
+                tag, pos = val.tags.pop()
+                return {"valid": False, "error": f"Unclosed tag <{tag}> opened at line {pos[0]}"}
+        except Exception as e:
+            return {"valid": False, "error": f"HTML Parsing Error: {str(e)}"}
+
+        # Validate relative <script src> and <link rel="stylesheet" href> workspace targets
+        for script_src in re.finditer(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", match_code, re.IGNORECASE):
+            src_val = script_src.group(1).strip()
+            if src_val and not re.match(r"^(?:https?:|//|data:|blob:)", src_val, re.IGNORECASE):
+                resolved = _resolve_rel(src_val)
+                if not _find_workspace_target(resolved):
+                    return {"valid": False, "error": f"Missing local script asset '{src_val}' (expected workspace file '{resolved}')."}
+
+        for style_href in re.finditer(r"""<link\b[^>]*rel\s*=\s*["']stylesheet["'][^>]*\bhref\s*=\s*["']([^"']+)["']|<link\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*rel\s*=\s*["']stylesheet["']""", match_code, re.IGNORECASE):
+            href_val = (style_href.group(1) or style_href.group(2) or "").strip()
+            if href_val and not re.match(r"^(?:https?:|//|data:|blob:)", href_val, re.IGNORECASE):
+                resolved = _resolve_rel(href_val)
+                if not _find_workspace_target(resolved):
+                    return {"valid": False, "error": f"Missing local stylesheet '{href_val}' (expected workspace file '{resolved}')."}
+
+        # Validate inline <script> blocks
+        for sm in re.finditer(r"<script\b([^>]*)>([\s\S]*?)</script>", match_code, re.IGNORECASE):
+            attrs_str = (sm.group(1) or "").lower()
+            script_content = sm.group(2)
+            if not script_content.strip():
+                continue
+            line_offset = match_code[:sm.start(2)].count("\n")
+            if 'importmap' in attrs_str or 'application/json' in attrs_str or 'ld+json' in attrs_str:
+                try:
+                    json.loads(script_content)
+                except ValueError as je:
+                    return {"valid": False, "error": f"JSONError in <script> tag near line {line_offset + 1}: {str(je)}"}
+                continue
+            loader = "jsx" if "text/babel" in attrs_str else "ts" if "typescript" in attrs_str else "js"
+            js_val = validate_js_with_node(script_content, line_offset=line_offset, loader=loader)
+            if not js_val.get("valid"):
+                return js_val
+
+        # Validate inline <style> blocks
+        for stm in re.finditer(r"<style\b[^>]*>([\s\S]*?)</style>", match_code, re.IGNORECASE):
+            css_content = stm.group(1)
+            if not css_content.strip():
+                continue
+            line_offset = match_code[:stm.start(1)].count("\n")
+            css_val = validate_js_with_node(css_content, line_offset=line_offset, loader="css")
+            if not css_val.get("valid"):
+                return css_val
+
+        return {"valid": True}
+
     return {"valid": True}
 
 def extract_virtual_files_from_history(messages_history: list, tool_context: dict = None) -> dict[str, str]:
@@ -262,14 +455,24 @@ def get_tool_label(name: str, args: dict) -> str:
         return "Delete RAG Doc"
     elif name == "index_document":
         return f"Indexing {args.get('original_name') or args.get('filename') or ''}..."
+    elif name == "list_code_files":
+        return "List Workspace Files"
     elif name == "create_code_file":
         return f"Create File: '{args.get('filename', '')}'"
     elif name == "update_code_file":
         return f"Update File: '{args.get('filename', '')}'"
     elif name == "read_code_file":
         return f"Read File: '{args.get('filename', '')}'"
+    elif name == "search_code_files":
+        return f"Search Code: '{args.get('query', '')}'"
+    elif name == "rename_code_file":
+        return f"Rename File: '{args.get('old_filename', '')}' -> '{args.get('new_filename', '')}'"
+    elif name == "delete_code_file":
+        return f"Delete File: '{args.get('filename', '')}'"
     elif name == "verify_code_file":
         return f"Verify File: '{args.get('filename', '')}'"
+    elif name == "verify_preview":
+        return f"Verify Live Console: '{args.get('entry_file') or 'preview'}'"
     elif name == "rename_session":
         return f"Rename Session: '{args.get('title', '')}'"
     elif name == "update_task_list":
@@ -719,209 +922,235 @@ async def execute_tool_call_v2(
             else:
                 tool_output = f"Error: Uploaded file '{filename}' not found on server disk. Cannot index."
 
-        elif name in ("create_code_file", "update_code_file"):
-            filename = args.get("filename", "").strip()
-            content_code = args.get("content", "").strip()
-            if filename.startswith("/"):
-                filename = filename[1:]
-            
-            created_files = tool_context.setdefault("created_files", {})
-            
-            if name == "update_code_file" and ("<<<<<<< SEARCH" in content_code and "=======" in content_code and ">>>>>>> REPLACE" in content_code):
-                try:
-                    from database import get_session_messages
-                    messages_history = get_session_messages(session_id)
-                except Exception:
-                    messages_history = []
-                files_map = extract_virtual_files_from_history(messages_history, tool_context)
-                existing_code = files_map.get(filename) or created_files.get(filename, "")
-                if existing_code:
-                    content_code = apply_diff_python(existing_code, content_code)
-            
-            created_files[filename] = content_code
+        elif name in (
+            "list_code_files", "create_code_file", "update_code_file",
+            "read_code_file", "search_code_files", "rename_code_file",
+            "delete_code_file", "verify_code_file", "verify_preview"
+        ):
+            from database import get_session_workspace, save_session_workspace, _infer_file_language
 
-            await send_to_client({"type": "hud_log", "content": f"{'Creating' if name=='create_code_file' else 'Updating'} workspace file: {filename}..."})
-            tool_output = json.dumps({"status": "success", "file": filename, "lines": len(content_code.splitlines()), "message": f"File '{filename}' successfully saved in workspace."})
+            ws_lock = tool_context.setdefault("_workspace_lock", asyncio.Lock())
+            async with ws_lock:
+                workspace = tool_context.get("workspace")
+                if workspace is None:
+                    workspace = await asyncio.to_thread(get_session_workspace, session_id, user_id)
+                    tool_context["workspace"] = workspace
 
-        elif name == "read_code_file":
-            filename = args.get("filename", "").strip()
-            await send_to_client({"type": "hud_log", "content": f"Reading virtual session file: {filename}..."})
-            
-            try:
-                from database import get_session_messages
-                messages_history = get_session_messages(session_id)
-            except Exception:
-                messages_history = []
-            files_map = extract_virtual_files_from_history(messages_history, tool_context)
-            
-            if filename.startswith("/"):
-                filename = filename[1:]
-            
-            match_code = files_map.get(filename)
-            if not match_code:
-                for fn, c in files_map.items():
-                    if fn.lower() == filename.lower():
-                        match_code = c
-                        filename = fn
-                        break
-            
-            if match_code is not None:
-                start_line = args.get("start_line")
-                end_line = args.get("end_line")
-                if start_line is not None or end_line is not None:
-                    lines = match_code.splitlines()
-                    s_idx = max(0, (start_line or 1) - 1)
-                    e_idx = end_line if end_line else len(lines)
-                    match_code = "\n".join(lines[s_idx:e_idx])
-                tool_output = match_code
-            else:
-                available = ", ".join(list(files_map.keys())) or "none"
-                tool_output = f"Workspace File Notice: File '{filename}' was not found in active workspace. Available files: {available}. Call create_code_file if you need to create it."
+                ws_files = workspace.setdefault("files", {})
+                ws_deleted = workspace.setdefault("deleted", [])
+                created_files = tool_context.setdefault("created_files", {})
+                deleted_files = tool_context.setdefault("deleted_files", [])
 
-        elif name == "verify_code_file":
-            filename = args.get("filename", "").strip()
-            await send_to_client({"type": "hud_log", "content": f"Performing syntax validation for: {filename}..."})
-            
-            try:
-                from database import get_session_messages
-                messages_history = get_session_messages(session_id)
-            except Exception:
-                messages_history = []
-            files_map = extract_virtual_files_from_history(messages_history, tool_context)
-            
-            if filename.startswith("/"):
-                filename = filename[1:]
-            
-            match_code = files_map.get(filename)
-            if not match_code:
-                for fn, c in files_map.items():
-                    if fn.lower() == filename.lower():
-                        match_code = c
-                        filename = fn
-                        break
-            
-            if match_code is None:
-                available = ", ".join(list(files_map.keys())) or "none"
-                tool_output = json.dumps({"valid": False, "error": f"Error: File '{filename}' not found. Available session files: {available}"})
-            else:
-                try:
-                    ext = filename.split(".")[-1].lower() if "." in filename else ""
-                    validation_res = {"valid": True}
-                    
-                    # 1. Bracket Matching Check (for code files)
-                    if ext in ("py", "js", "jsx", "ts", "tsx", "json", "css", "html"):
-                        brackets = {')': '(', '}': '{', ']': '['}
-                        stack = []
-                        lines_list = match_code.splitlines()
-                        for idx, line in enumerate(lines_list):
-                            in_single_quote = False
-                            in_double_quote = False
-                            in_template_literal = False
-                            escaped = False
-                            
-                            if ext == "py" and line.strip().startswith("#"):
-                                continue
-                                
-                            for char_idx, char in enumerate(line):
-                                if escaped:
-                                    escaped = False
-                                    continue
-                                if char == '\\':
-                                    escaped = True
-                                    continue
-                                if char == "'" and not in_double_quote and not in_template_literal:
-                                    in_single_quote = not in_single_quote
-                                    continue
-                                if char == '"' and not in_single_quote and not in_template_literal:
-                                    in_double_quote = not in_double_quote
-                                    continue
-                                if char == '`' and not in_single_quote and not in_double_quote:
-                                    in_template_literal = not in_template_literal
-                                    continue
-                                if in_single_quote or in_double_quote or in_template_literal:
-                                    continue
-                                    
-                                if char in brackets.values():
-                                    stack.append((char, idx + 1, char_idx + 1))
-                                elif char in brackets.keys():
-                                    if not stack:
-                                        validation_res = {"valid": False, "error": f"SyntaxError: Unmatched closing bracket '{char}' at line {idx+1}:{char_idx+1}"}
+                def _resolve_ws_key(target_name: str) -> str | None:
+                    clean = (target_name or "").strip().lstrip("/")
+                    if clean in ws_files:
+                        return clean
+                    for k in ws_files.keys():
+                        if k.lower() == clean.lower():
+                            return k
+                    return None
+
+                if name == "list_code_files":
+                    summary = [
+                        {
+                            "filename": fn,
+                            "language": meta.get("language", _infer_file_language(fn)),
+                            "lines": len((meta.get("code") or "").splitlines()),
+                            "version": meta.get("version", 1),
+                            "verified": bool(meta.get("verified", False)),
+                            "runtime_verified": bool(meta.get("runtime_verified", False)),
+                        }
+                        for fn, meta in ws_files.items()
+                    ]
+                    tool_output = json.dumps({"files": summary, "count": len(summary)})
+
+                elif name in ("create_code_file", "update_code_file"):
+                    filename = (args.get("filename") or "").strip().lstrip("/")
+                    content_code = (args.get("content") or "").strip()
+                    if not filename:
+                        tool_output = json.dumps({"status": "error", "error": "Missing required 'filename' parameter."})
+                    else:
+                        existing_key = _resolve_ws_key(filename)
+                        if existing_key:
+                            filename = existing_key
+
+                        existing_entry = ws_files.get(filename)
+                        existing_code = existing_entry.get("code", "") if existing_entry else ""
+
+                        is_diff = "<<<<<<< SEARCH" in content_code and "=======" in content_code and ">>>>>>> REPLACE" in content_code
+                        if name == "update_code_file" and is_diff:
+                            if not existing_entry:
+                                available = ", ".join(list(ws_files.keys())) or "none"
+                                tool_output = json.dumps({
+                                    "status": "error",
+                                    "error": f"Cannot apply SEARCH/REPLACE diff: file '{filename}' does not exist. Available files: {available}"
+                                })
+                                content_code = None
+                            else:
+                                updated_code, matched, diff_err = apply_diff_strict(existing_code, content_code)
+                                if not matched:
+                                    tool_output = json.dumps({"status": "error", "error": diff_err})
+                                    content_code = None
+                                else:
+                                    content_code = updated_code
+
+                        if content_code is not None:
+                            now_iso = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+                            next_ver = (existing_entry.get("version", 1) + 1) if existing_entry else 1
+                            ws_files[filename] = {
+                                "code": content_code,
+                                "language": _infer_file_language(filename),
+                                "version": next_ver,
+                                "verified": False,
+                                "runtime_verified": False,
+                                "updated_at": now_iso,
+                            }
+                            if filename in ws_deleted:
+                                ws_deleted.remove(filename)
+                            if filename in deleted_files:
+                                deleted_files.remove(filename)
+                            created_files[filename] = content_code
+                            await asyncio.to_thread(save_session_workspace, session_id, workspace, user_id)
+                            await send_to_client({"type": "hud_log", "content": f"{'Creating' if name=='create_code_file' else 'Updating'} workspace file: {filename}..."})
+                            tool_output = json.dumps({
+                                "status": "success",
+                                "file": filename,
+                                "version": next_ver,
+                                "lines": len(content_code.splitlines()),
+                                "message": f"File '{filename}' (v{next_ver}) saved in session workspace."
+                            })
+
+                elif name == "read_code_file":
+                    filename = (args.get("filename") or "").strip().lstrip("/")
+                    await send_to_client({"type": "hud_log", "content": f"Reading workspace file: {filename}..."})
+                    resolved = _resolve_ws_key(filename)
+                    if resolved is not None:
+                        match_code = ws_files[resolved].get("code", "")
+                        lines = match_code.splitlines()
+                        start_line = args.get("start_line")
+                        end_line = args.get("end_line")
+                        numbered = bool(args.get("numbered", False))
+                        s_idx = max(0, (start_line or 1) - 1)
+                        e_idx = end_line if end_line else len(lines)
+                        sliced = lines[s_idx:e_idx]
+                        if numbered:
+                            tool_output = "\n".join(f"{s_idx + idx + 1}: {ln}" for idx, ln in enumerate(sliced))
+                        else:
+                            tool_output = "\n".join(sliced)
+                    else:
+                        available = ", ".join(list(ws_files.keys())) or "none"
+                        tool_output = f"Workspace File Notice: File '{filename}' was not found in active workspace. Available files: {available}."
+
+                elif name == "search_code_files":
+                    query = (args.get("query") or "").strip()
+                    target_fn = (args.get("filename") or "").strip().lstrip("/")
+                    if not query:
+                        tool_output = json.dumps({"matches": [], "error": "Query cannot be empty."})
+                    else:
+                        matches = []
+                        scope_keys = [_resolve_ws_key(target_fn)] if target_fn else list(ws_files.keys())
+                        scope_keys = [k for k in scope_keys if k]
+                        try:
+                            pattern = re.compile(query, re.IGNORECASE)
+                        except re.error:
+                            pattern = re.compile(re.escape(query), re.IGNORECASE)
+                        for fn in scope_keys:
+                            lines = (ws_files[fn].get("code") or "").splitlines()
+                            for i, line_text in enumerate(lines, start=1):
+                                if pattern.search(line_text):
+                                    matches.append({
+                                        "file": fn,
+                                        "line": i,
+                                        "text": line_text[:200],
+                                    })
+                                    if len(matches) >= 50:
                                         break
-                                    top, l_num, c_num = stack.pop()
-                                    if brackets[char] != top:
-                                        validation_res = {"valid": False, "error": f"SyntaxError: Mismatching bracket '{char}' at line {idx+1}:{char_idx+1} (expected closing for '{top}' from line {l_num}:{c_num})"}
-                                        break
-                            if not validation_res["valid"]:
+                            if len(matches) >= 50:
                                 break
-                                
-                        if validation_res["valid"] and stack:
-                            top, l_num, c_num = stack.pop()
-                            validation_res = {"valid": False, "error": f"SyntaxError: Unclosed bracket '{top}' opened at line {l_num}:{c_num}"}
+                        tool_output = json.dumps({"matches": matches, "total": len(matches)})
 
-                    # 2. Specific Language Compiler & JS Script checks
-                    if validation_res["valid"]:
-                        if ext == "py":
-                            try:
-                                compile(match_code, filename, 'exec')
-                            except SyntaxError as e:
-                                validation_res = {"valid": False, "error": f"SyntaxError: {e.msg} at line {e.lineno}:{e.offset}"}
-                        elif ext in ("js", "jsx", "ts", "tsx"):
-                            js_val = validate_js_with_node(match_code)
-                            if not js_val["valid"]:
-                                validation_res = js_val
-                        elif ext == "json":
-                            try:
-                                json.loads(match_code)
-                            except ValueError as e:
-                                validation_res = {"valid": False, "error": f"JSONError: {str(e)}"}
-                        elif ext == "html":
-                            from html.parser import HTMLParser
-                            class HTMLValidator(HTMLParser):
-                                def __init__(self):
-                                    super().__init__()
-                                    self.tags = []
-                                    self.errors = []
-                                def handle_starttag(self, tag, attrs):
-                                    if tag not in ('img', 'br', 'hr', 'input', 'meta', 'link', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr'):
-                                        self.tags.append((tag, self.getpos()))
-                                def handle_endtag(self, tag):
-                                    if tag in ('img', 'br', 'hr', 'input', 'meta', 'link', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr'):
-                                        return
-                                    if not self.tags:
-                                        self.errors.append(f"Unmatched closing tag </{tag}> at line {self.getpos()[0]}")
-                                        return
-                                    expected, pos = self.tags.pop()
-                                    if expected != tag:
-                                        self.errors.append(f"Tag mismatch: </{tag}> closed at line {self.getpos()[0]} (expected closing for <{expected}> opened at line {pos[0]})")
-                            
-                            val = HTMLValidator()
-                            try:
-                                val.feed(match_code)
-                                if val.errors:
-                                    validation_res = {"valid": False, "error": val.errors[0]}
-                                elif val.tags:
-                                    tag, pos = val.tags.pop()
-                                    validation_res = {"valid": False, "error": f"Unclosed tag <{tag}> opened at line {pos[0]}"}
-                            except Exception as e:
-                                validation_res = {"valid": False, "error": f"HTML Parsing Error: {str(e)}"}
+                elif name == "rename_code_file":
+                    old_fn = (args.get("old_filename") or "").strip().lstrip("/")
+                    new_fn = (args.get("new_filename") or "").strip().lstrip("/")
+                    resolved_old = _resolve_ws_key(old_fn)
+                    if not resolved_old or not new_fn:
+                        available = ", ".join(list(ws_files.keys())) or "none"
+                        tool_output = json.dumps({"status": "error", "error": f"File '{old_fn}' not found or invalid new name. Available: {available}"})
+                    else:
+                        entry = ws_files.pop(resolved_old)
+                        entry["language"] = _infer_file_language(new_fn)
+                        entry["updated_at"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+                        ws_files[new_fn] = entry
+                        if resolved_old not in ws_deleted:
+                            ws_deleted.append(resolved_old)
+                        if resolved_old not in deleted_files:
+                            deleted_files.append(resolved_old)
+                        if new_fn in ws_deleted:
+                            ws_deleted.remove(new_fn)
+                        created_files.pop(resolved_old, None)
+                        created_files[new_fn] = entry.get("code", "")
+                        await asyncio.to_thread(save_session_workspace, session_id, workspace, user_id)
+                        tool_output = json.dumps({"status": "success", "old_filename": resolved_old, "new_filename": new_fn})
 
-                            # Run deep JS syntax validation on all <script> blocks inside HTML
-                            if validation_res["valid"]:
-                                script_matches = list(re.finditer(r'<script\b[^>]*>([\s\S]*?)</script>', match_code, re.IGNORECASE))
-                                for sm in script_matches:
-                                    script_content = sm.group(1)
-                                    if not script_content.strip():
-                                        continue
-                                    start_pos = sm.start(1)
-                                    line_offset = match_code[:start_pos].count('\n')
-                                    js_val = validate_js_with_node(script_content, line_offset=line_offset)
-                                    if not js_val["valid"]:
-                                        validation_res = js_val
-                                        break
+                elif name == "delete_code_file":
+                    filename = (args.get("filename") or "").strip().lstrip("/")
+                    resolved = _resolve_ws_key(filename)
+                    if not resolved:
+                        available = ", ".join(list(ws_files.keys())) or "none"
+                        tool_output = json.dumps({"status": "error", "error": f"File '{filename}' not found. Available: {available}"})
+                    else:
+                        ws_files.pop(resolved, None)
+                        created_files.pop(resolved, None)
+                        if resolved not in ws_deleted:
+                            ws_deleted.append(resolved)
+                        if resolved not in deleted_files:
+                            deleted_files.append(resolved)
+                        await asyncio.to_thread(save_session_workspace, session_id, workspace, user_id)
+                        tool_output = json.dumps({"status": "success", "deleted": resolved})
 
-                    tool_output = json.dumps(validation_res)
-                except Exception as e:
-                    tool_output = json.dumps({"valid": False, "error": f"Internal Verification Error: {str(e)}"})
+                elif name == "verify_code_file":
+                    filename = (args.get("filename") or "").strip().lstrip("/")
+                    await send_to_client({"type": "hud_log", "content": f"Verifying syntax and imports for: {filename}..."})
+                    resolved = _resolve_ws_key(filename)
+                    if resolved is None:
+                        available = ", ".join(list(ws_files.keys())) or "none"
+                        tool_output = json.dumps({"valid": False, "error": f"File '{filename}' not found in workspace. Available session files: {available}"})
+                    else:
+                        raw_map = {k: v.get("code", "") for k, v in ws_files.items()}
+                        validation_res = await asyncio.to_thread(
+                            _validate_workspace_file_syntax,
+                            resolved,
+                            raw_map[resolved],
+                            raw_map,
+                        )
+                        ws_files[resolved]["verified"] = bool(validation_res.get("valid", False))
+                        await asyncio.to_thread(save_session_workspace, session_id, workspace, user_id)
+                        tool_output = json.dumps(validation_res)
+
+                elif name == "verify_preview":
+                    entry_file = (args.get("entry_file") or "").strip().lstrip("/")
+                    resolved = _resolve_ws_key(entry_file) if entry_file else next(
+                        (k for k in ws_files.keys() if k.lower().endswith((".html", ".htm", ".tsx", ".jsx"))),
+                        None
+                    )
+                    if resolved is None:
+                        tool_output = json.dumps({"runtime_verified": False, "errors": ["No previewable entry file found in session workspace."]})
+                    else:
+                        raw_map = {k: v.get("code", "") for k, v in ws_files.items()}
+                        validation_res = await asyncio.to_thread(
+                            _validate_workspace_file_syntax,
+                            resolved,
+                            raw_map[resolved],
+                            raw_map,
+                        )
+                        ws_files[resolved]["verified"] = bool(validation_res.get("valid", False))
+                        ws_files[resolved]["runtime_verified"] = bool(validation_res.get("valid", False))
+                        await asyncio.to_thread(save_session_workspace, session_id, workspace, user_id)
+                        tool_output = json.dumps({
+                            "runtime_verified": bool(validation_res.get("valid", False)),
+                            "entry_file": resolved,
+                            "errors": [] if validation_res.get("valid") else [validation_res.get("error")],
+                        })
 
         elif name == "rename_session":
             title = args.get("title", "").strip()

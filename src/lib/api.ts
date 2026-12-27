@@ -257,6 +257,7 @@ export async function fetchSessionMessages(sessionId: string) {
   const res = await apiRequest(`/sessions/${sessionId}`);
   return {
     messages: res.messages || [],
+    workspaceFiles: res.workspace_files || {},
     contextPercent: res.context_percent || 0
   };
 }
@@ -291,6 +292,7 @@ export async function fetchSharedSession(sessionId: string, shareToken: string) 
   return {
     session: data.session || { id: sessionId, name: "Shared Chat" },
     messages: data.messages || [],
+    workspaceFiles: data.workspace_files || {},
     contextPercent: data.context_percent || 0,
   };
 }
@@ -426,7 +428,8 @@ export async function prepareSessionPayload(
   model: string,
   variant: string,
   skipTools?: boolean,
-  planMode?: boolean
+  planMode?: boolean,
+  editingFile?: string | null
 ) {
   const options: Intl.DateTimeFormatOptions = {
     weekday: 'long',
@@ -447,7 +450,8 @@ export async function prepareSessionPayload(
     variant,
     client_time: clientTime,
     skip_tools: !!skipTools,
-    plan_mode: !!planMode
+    plan_mode: !!planMode,
+    editing_file: editingFile || undefined
   });
 }
 
@@ -457,10 +461,16 @@ export async function executeBackendTools(sessionId: string, toolCalls: any[]) {
   });
 }
 
-export async function logAssistantResponse(sessionId: string, content: string, createdFiles?: Record<string, string>) {
+export async function logAssistantResponse(
+  sessionId: string,
+  content: string,
+  createdFiles?: Record<string, string>,
+  workspaceSnapshot?: Record<string, any>
+) {
   return apiRequest(`/sessions/${sessionId}/log`, "POST", {
     content,
-    created_files: createdFiles
+    created_files: createdFiles,
+    workspace_snapshot: workspaceSnapshot
   });
 }
 

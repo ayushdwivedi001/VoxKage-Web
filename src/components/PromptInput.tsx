@@ -176,6 +176,16 @@ export default function PromptInput({
     };
   }, [plusPopupOpen]);
 
+  // Auto-focus prompt input when user clicks Edit in FileInspectorPanel
+  useEffect(() => {
+    if (editingFile) {
+      const timer = setTimeout(() => {
+        editorRef.current?.focus();
+      }, 60);
+      return () => clearTimeout(timer);
+    }
+  }, [editingFile]);
+
   const handleTakeScreenshot = async () => {
     try {
       setPlusPopupOpen(false);
