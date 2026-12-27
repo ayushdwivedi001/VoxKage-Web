@@ -25,6 +25,7 @@ export default function MemoryWorkspace({
   onToggleSidebar,
 }: MemoryWorkspaceProps) {
   const [isLightMode, setIsLightMode] = useState(false);
+  const [isMobileView, setIsMobileView] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -54,6 +55,14 @@ export default function MemoryWorkspace({
     const observer = new MutationObserver(checkTheme);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
     return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
+    const syncMobile = () => setIsMobileView(mq.matches);
+    syncMobile();
+    mq.addEventListener("change", syncMobile);
+    return () => mq.removeEventListener("change", syncMobile);
   }, []);
 
   useEffect(() => {
@@ -217,107 +226,113 @@ export default function MemoryWorkspace({
         isLightMode ? "bg-[#DBDAD4] text-[#141413]" : "bg-[#05050a] text-zinc-100"
       }`}
     >
-      {/* === LEFT / MAIN INTERACTIVE NEURON BRAIN CANVAS === */}
-      <div className="relative flex-grow h-full min-w-0 overflow-hidden">
-        {/* Top-left editorial header */}
-        <div className="pointer-events-none absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 md:px-7 h-16">
-          <div className="flex items-center gap-3 pointer-events-auto">
-            {onToggleSidebar && (
-              <button
-                type="button"
-                onClick={onToggleSidebar}
-                className={`flex md:hidden items-center justify-center w-9 h-9 rounded-xl active:scale-95 cursor-pointer transition-all duration-200 ${
-                  isLightMode
-                    ? "bg-[#3d3d3a] border border-[#252523] text-[#e6dfd8]"
-                    : "bg-white/5 border border-white/10 text-zinc-300 hover:text-white"
-                }`}
-                aria-label="Open sidebar"
-              >
-                <PanelLeft className="w-4 h-4" />
-              </button>
-            )}
-            <div className="flex items-baseline gap-3">
-              <h1
-                className={`text-[24px] font-normal tracking-tight ${
-                  isLightMode ? "text-[#141413]" : "text-zinc-100"
-                }`}
-                style={{ fontFamily: "Copernicus, Tiempos, Georgia, serif" }}
-              >
-                Memory
-              </h1>
-              <span
-                className={`text-[12.5px] font-sans ${
-                  isLightMode ? "text-[#6c6a64]" : "text-zinc-400"
-                }`}
-              >
-                {memories.length} {memories.length === 1 ? "neuron" : "neurons"}
-              </span>
+      {/* === LEFT / MAIN INTERACTIVE NEURON BRAIN CANVAS (Desktop / Laptop only) === */}
+      {!isMobileView && (
+        <div className="relative flex-grow h-full min-w-0 overflow-hidden">
+          {/* Top-left editorial header */}
+          <div className="pointer-events-none absolute top-0 left-0 right-0 z-20 flex items-center justify-between px-4 md:px-7 h-16">
+            <div className="flex items-center gap-3 pointer-events-auto">
+              {onToggleSidebar && (
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  className={`flex md:hidden items-center justify-center w-9 h-9 rounded-xl active:scale-95 cursor-pointer transition-all duration-200 ${
+                    isLightMode
+                      ? "bg-[#3d3d3a] border border-[#252523] text-[#e6dfd8]"
+                      : "bg-white/5 border border-white/10 text-zinc-300 hover:text-white"
+                  }`}
+                  aria-label="Open sidebar"
+                >
+                  <PanelLeft className="w-4 h-4" />
+                </button>
+              )}
+              <div className="flex items-baseline gap-3">
+                <h1
+                  className={`text-[24px] font-normal tracking-tight ${
+                    isLightMode ? "text-[#141413]" : "text-zinc-100"
+                  }`}
+                  style={{ fontFamily: "Copernicus, Tiempos, Georgia, serif" }}
+                >
+                  Memory
+                </h1>
+                <span
+                  className={`text-[12.5px] font-sans ${
+                    isLightMode ? "text-[#6c6a64]" : "text-zinc-400"
+                  }`}
+                >
+                  {memories.length} {memories.length === 1 ? "neuron" : "neurons"}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 pointer-events-auto">
+              {isLoading && (
+                <span
+                  className={`text-[12px] flex items-center gap-1.5 ${
+                    isLightMode ? "text-[#6c6a64]" : "text-zinc-400"
+                  }`}
+                >
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  Syncing
+                </span>
+              )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 pointer-events-auto">
-            {isLoading && (
-              <span
-                className={`text-[12px] flex items-center gap-1.5 ${
-                  isLightMode ? "text-[#6c6a64]" : "text-zinc-400"
-                }`}
+          {loadError && (
+            <div className="absolute top-16 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-xl border border-red-500/30 bg-red-950/80 text-red-200 text-[12.5px]">
+              {loadError}
+            </div>
+          )}
+
+          <MemoryNeuronCanvas
+            memories={memories}
+            isLightMode={isLightMode}
+            selectedMemoryId={selectedMemory?.id || null}
+            highlightedMemoryId={highlightedMemoryId}
+            onSelectMemory={(mem) => {
+              setHighlightedMemoryId(mem.id);
+              openEditPanel(mem);
+            }}
+            onHoverMemory={(mem) => setHighlightedMemoryId(mem?.id || null)}
+          />
+
+          {/* Bottom-right compact dark floating action box (when right panel is collapsed) */}
+          {!panelOpen && (
+            <div className="absolute bottom-5 right-5 z-20 flex items-center gap-1.5 rounded-2xl bg-[#141418] border border-zinc-800/80 p-1.5 shadow-none">
+              <button
+                type="button"
+                onClick={openCreatePanel}
+                className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-[13px] font-medium text-zinc-200 hover:text-white hover:bg-zinc-800/75 transition-colors cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                Syncing
-              </span>
-            )}
-          </div>
+                <Plus className="w-4 h-4 text-zinc-300" />
+                <span>Add Memory</span>
+              </button>
+              <div className="w-[1px] h-5 bg-zinc-800" />
+              <button
+                type="button"
+                onClick={openListPanel}
+                className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-[13px] font-medium text-zinc-200 hover:text-white hover:bg-zinc-800/75 transition-colors cursor-pointer"
+              >
+                <Layers className="w-4 h-4 text-zinc-300" />
+                <span>Show All Memories</span>
+                <span className="ml-0.5 px-1.5 py-0.5 rounded-md bg-zinc-800 text-zinc-300 text-[11px] font-mono">
+                  {memories.length}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
+      )}
 
-        {loadError && (
-          <div className="absolute top-16 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-xl border border-red-500/30 bg-red-950/80 text-red-200 text-[12.5px]">
-            {loadError}
-          </div>
-        )}
-
-        <MemoryNeuronCanvas
-          memories={memories}
-          isLightMode={isLightMode}
-          selectedMemoryId={selectedMemory?.id || null}
-          highlightedMemoryId={highlightedMemoryId}
-          onSelectMemory={(mem) => {
-            setHighlightedMemoryId(mem.id);
-            openEditPanel(mem);
-          }}
-          onHoverMemory={(mem) => setHighlightedMemoryId(mem?.id || null)}
-        />
-
-        {/* Bottom-right compact dark floating action box (when right panel is collapsed) */}
-        {!panelOpen && (
-          <div className="absolute bottom-5 right-5 z-20 flex items-center gap-1.5 rounded-2xl bg-[#141418] border border-zinc-800/80 p-1.5 shadow-none">
-            <button
-              type="button"
-              onClick={openCreatePanel}
-              className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-[13px] font-medium text-zinc-200 hover:text-white hover:bg-zinc-800/75 transition-colors cursor-pointer"
-            >
-              <Plus className="w-4 h-4 text-zinc-300" />
-              <span>Add Memory</span>
-            </button>
-            <div className="w-[1px] h-5 bg-zinc-800" />
-            <button
-              type="button"
-              onClick={openListPanel}
-              className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-[13px] font-medium text-zinc-200 hover:text-white hover:bg-zinc-800/75 transition-colors cursor-pointer"
-            >
-              <Layers className="w-4 h-4 text-zinc-300" />
-              <span>Show All Memories</span>
-              <span className="ml-0.5 px-1.5 py-0.5 rounded-md bg-zinc-800 text-zinc-300 text-[11px] font-mono">
-                {memories.length}
-              </span>
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* === RIGHT EXPANDED MEMORY INSPECTOR / EDITOR PANEL === */}
-      {panelOpen && (
+      {/* === EXPANDED MEMORY INSPECTOR / EDITOR PANEL (Split on Desktop, Fullscreen All Memories on Mobile) === */}
+      {(panelOpen || isMobileView) && (
         <aside
-          className={`fixed inset-0 z-40 md:relative md:inset-auto md:z-20 w-full md:w-[400px] lg:w-[430px] h-full flex-shrink-0 border-l flex flex-col transition-all duration-200 ${
+          className={`${
+            isMobileView
+              ? "relative w-full h-full flex-grow"
+              : "fixed inset-0 z-40 md:relative md:inset-auto md:z-20 w-full md:w-[400px] lg:w-[430px] h-full flex-shrink-0 border-l"
+          } flex flex-col transition-all duration-200 ${
             isLightMode
               ? "bg-[#FAF9F5] border-[#C3C2B7] text-[#141413]"
               : "bg-[#0d0d11] border-zinc-800/80 text-zinc-100"
@@ -325,14 +340,14 @@ export default function MemoryWorkspace({
         >
           {/* Panel Header */}
           <div
-            className={`flex items-center justify-between px-5 h-16 border-b flex-shrink-0 ${
+            className={`flex items-center justify-between px-4 md:px-5 h-16 border-b flex-shrink-0 ${
               isLightMode
                 ? "bg-[#EFE9DE] border-[#C3C2B7]"
                 : "bg-[#111116] border-zinc-800/80"
             }`}
           >
             <div className="flex items-center gap-2.5 min-w-0">
-              {panelMode !== "list" && (
+              {panelMode !== "list" ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -349,6 +364,21 @@ export default function MemoryWorkspace({
                 >
                   <ArrowLeft className="w-4 h-4" />
                 </button>
+              ) : (
+                isMobileView && onToggleSidebar && (
+                  <button
+                    type="button"
+                    onClick={onToggleSidebar}
+                    className={`flex items-center justify-center w-9 h-9 rounded-xl active:scale-95 cursor-pointer transition-all duration-200 ${
+                      isLightMode
+                        ? "bg-[#3d3d3a] border border-[#252523] text-[#e6dfd8]"
+                        : "bg-white/5 border border-white/10 text-zinc-300 hover:text-white"
+                    }`}
+                    aria-label="Open sidebar"
+                  >
+                    <PanelLeft className="w-4 h-4" />
+                  </button>
+                )
               )}
               <h2 className="text-[15px] font-medium font-sans truncate">
                 {panelMode === "create"
@@ -357,6 +387,13 @@ export default function MemoryWorkspace({
                   ? "Edit Memory"
                   : "All Memories"}
               </h2>
+              {isMobileView && isLoading && (
+                <RefreshCw
+                  className={`w-3.5 h-3.5 animate-spin flex-shrink-0 ${
+                    isLightMode ? "text-[#6c6a64]" : "text-zinc-400"
+                  }`}
+                />
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -370,24 +407,32 @@ export default function MemoryWorkspace({
                   <span>Add</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => {
-                  setPanelOpen(false);
-                  setSelectedMemory(null);
-                  setHighlightedMemoryId(null);
-                }}
-                className={`flex items-center justify-center w-8 h-8 rounded-lg transition-colors cursor-pointer ${
-                  isLightMode
-                    ? "bg-[#e6dfd8] hover:bg-[#d9d2c9] text-[#141413]"
-                    : "bg-zinc-800/50 hover:bg-zinc-800 text-zinc-300"
-                }`}
-                aria-label="Close memory panel"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              {!isMobileView && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPanelOpen(false);
+                    setSelectedMemory(null);
+                    setHighlightedMemoryId(null);
+                  }}
+                  className={`flex items-center justify-center w-8 h-8 rounded-lg transition-colors cursor-pointer ${
+                    isLightMode
+                      ? "bg-[#e6dfd8] hover:bg-[#d9d2c9] text-[#141413]"
+                      : "bg-zinc-800/50 hover:bg-zinc-800 text-zinc-300"
+                  }`}
+                  aria-label="Close memory panel"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
           </div>
+
+          {isMobileView && loadError && (
+            <div className="mx-4 mt-3 px-3.5 py-2 rounded-xl border border-red-500/30 bg-red-950/80 text-red-200 text-[12.5px]">
+              {loadError}
+            </div>
+          )}
 
           {/* Panel Body */}
           {panelMode === "list" ? (
