@@ -46,6 +46,8 @@ interface SidebarProps {
   isChatActive?: boolean;
   userName?: string;
   userAvatarUrl?: string;
+  activeView?: "chat" | "memory";
+  onOpenMemory?: () => void;
 }
 
 const SidebarTooltip = ({ children, text, show }: { children: React.ReactNode; text: string; show: boolean }) => {
@@ -79,6 +81,8 @@ export default function Sidebar({
   isChatActive = false,
   userName = "Ayush",
   userAvatarUrl = "",
+  activeView = "chat",
+  onOpenMemory,
 }: SidebarProps) {
   const [activePopupSessionId, setActivePopupSessionId] = useState<string | null>(null);
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
@@ -342,9 +346,17 @@ export default function Sidebar({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
+                    onOpenMemory?.();
+                    autoCloseMobile();
                   }}
-                  className={`flex items-center rounded-xl text-zinc-400 hover:text-zinc-100 transition-colors duration-150 group text-left relative cursor-pointer ${
-                    isExpanded ? "w-full h-[36px] pl-[9px] hover:bg-white/5" : "w-[36px] h-[36px] justify-center hover:bg-white/10"
+                  className={`flex items-center rounded-xl transition-colors duration-150 group text-left relative cursor-pointer ${
+                    activeView === "memory"
+                      ? isExpanded
+                        ? "w-full h-[36px] pl-[9px] bg-white/10 text-white"
+                        : "w-[36px] h-[36px] justify-center bg-white/15 [.light_&]:bg-black/10 text-white [.light_&]:text-[#141413]"
+                      : isExpanded
+                      ? "w-full h-[36px] pl-[9px] text-zinc-400 hover:text-zinc-100 hover:bg-white/5"
+                      : "w-[36px] h-[36px] justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/10"
                   }`}
                   aria-label="Memory"
                 >

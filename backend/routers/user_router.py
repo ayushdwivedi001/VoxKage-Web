@@ -7,10 +7,21 @@ from database import (
     get_user_settings_profile, save_user_settings_profile,
     get_system_kilo_api_key
 )
-from memory_engine import recall_user
+from memory_engine import (
+    recall_user,
+    list_user_memories,
+    create_user_memory_item,
+    update_user_memory_item,
+    delete_user_memory_item,
+)
 from kilo_client import fetch_kilo_models, is_legacy_opencode_model
 from tool_schemas import TOOLS_SCHEMA
-from models_schemas import SaveFavoritesRequest, SaveSettingsProfileRequest
+from models_schemas import (
+    SaveFavoritesRequest,
+    SaveSettingsProfileRequest,
+    CreateUserMemoryRequest,
+    UpdateUserMemoryRequest,
+)
 
 router = APIRouter(tags=["user"])
 
@@ -131,3 +142,35 @@ def save_settings_profile(
     merged["user_id"] = user
     saved_profile = save_user_settings_profile(user, merged)
     return {"settings_profile": saved_profile}
+
+
+@router.get("/user/memories")
+def get_memories_endpoint(user: str = Depends(get_current_user)):
+    return {"memories": list_user_memories(user)}
+
+
+@router.post("/user/memories")
+def create_memory_endpoint(
+    req: CreateUserMemoryRequest,
+    user: str = Depends(get_current_user)
+):
+    saved = create_user_memory_item(user, req.category, req.title, req.content)
+    return {"memory": saved}
+
+
+@router.put("/user/memories/{memory_id}")
+def update_memory_endpoint(
+    memory_id: str,
+    req: UpdateUserMemoryRequest,
+    user: str = Depends(get_current_user)
+):
+    updated = update_user_memory_item(user, memory_id, req.category, req.title, req.content)
+    return {"memory": updated}
+
+
+@router.delete("/user/memories/{memory_id}")
+def delete_memory_endpoint(
+    memory_id: str,
+    user: str = Depends(get_current_user)
+):
+    return delete_user_memory_item(user, memory_id)

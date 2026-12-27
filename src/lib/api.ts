@@ -554,3 +554,37 @@ export async function resetPassword(email: string, resetCode: string, newPasswor
   return res.json();
 }
 
+export interface UserMemoryItem {
+  id: string;
+  category: string;
+  key: string;
+  value: string;
+  updated_at?: string;
+}
+
+export async function fetchUserMemories(): Promise<UserMemoryItem[]> {
+  const res = await apiRequest("/user/memories");
+  return Array.isArray(res?.memories) ? res.memories : [];
+}
+
+export async function createUserMemory(payload: {
+  category: string;
+  title: string;
+  content: string;
+}): Promise<UserMemoryItem> {
+  const res = await apiRequest("/user/memories", "POST", payload);
+  return res.memory;
+}
+
+export async function updateUserMemory(
+  memoryId: string,
+  payload: { category?: string; title?: string; content?: string }
+): Promise<UserMemoryItem> {
+  const res = await apiRequest(`/user/memories/${encodeURIComponent(memoryId)}`, "PUT", payload);
+  return res.memory;
+}
+
+export async function deleteUserMemory(memoryId: string): Promise<void> {
+  await apiRequest(`/user/memories/${encodeURIComponent(memoryId)}`, "DELETE");
+}
+

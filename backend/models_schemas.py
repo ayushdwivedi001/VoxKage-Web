@@ -147,3 +147,15 @@ class DisconnectRequest(BaseModel):
 
 class RefreshMCPRequest(BaseModel):
     provider: str
+
+
+class CreateUserMemoryRequest(BaseModel):
+    category: str = "general"
+    title: str
+    content: str
+
+
+class UpdateUserMemoryRequest(BaseModel):
+    category: Optional[str] = None
+    title: Optional[str] = None
+    content: Optional[str] = None

@@ -33,9 +33,14 @@ def remember_user(user_id: str, category: str, key: str, value: str) -> str:
 def recall_user(user_id: str, query: str = "") -> str:
     db = get_db()
     
-    query_builder = db.table("user_memories").select("*").eq("user_id", user_id)
+    query_builder = (
+        db.table("user_memories")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("updated_at", desc=True)
+    )
     res = query_builder.execute()
-    memories = res.data or []
+    memories = [m for m in (res.data or []) if m.get("category") != "trusted_actions"]
     
     if not memories:
         return "[SOUL] No user profile data saved yet."
@@ -54,10 +59,109 @@ def recall_user(user_id: str, query: str = "") -> str:
         return f"[SOUL] No user facts found matching '{query}'."
 
     lines = ["[SOUL] Relevant User Profile Details:"]
-    for m in filtered[:12]: # Limit to 12 items for token efficiency
+    for m in filtered[:25]:
         lines.append(f"  • {m['category']}.{m['key']}: {m['value']}")
         
     return "\n".join(lines)
+
+
+def list_user_memories(user_id: str) -> list[dict]:
+    """Return all user-visible memories ordered by most recently updated."""
+    db = get_db()
+    res = (
+        db.table("user_memories")
+        .select("id, category, key, value, updated_at")
+        .eq("user_id", user_id)
+        .order("updated_at", desc=True)
+        .execute()
+    )
+    rows = res.data or []
+    return [m for m in rows if (m.get("category") or "").lower() != "trusted_actions"]
+
+
+def create_user_memory_item(user_id: str, category: str, title: str, content: str) -> dict:
+    """Create or upsert a titled user memory item cleanly in Supabase."""
+    db = get_db()
+    cat = (category or "general").strip().lower() or "general"
+    clean_title = (title or "").strip()
+    clean_content = (content or "").strip()
+    if not clean_title or not clean_content:
+        raise HTTPException(status_code=400, detail="Both title and description are required.")
+
+    data = {
+        "user_id": user_id,
+        "category": cat,
+        "key": clean_title,
+        "value": clean_content,
+        "updated_at": datetime.utcnow().isoformat(),
+    }
+    res = db.table("user_memories").upsert(
+        data,
+        on_conflict="user_id,category,key"
+    ).execute()
+    if not res.data:
+        raise HTTPException(status_code=500, detail="Failed to save memory.")
+    return res.data[0]
+
+
+def update_user_memory_item(
+    user_id: str,
+    memory_id: str,
+    category: str | None = None,
+    title: str | None = None,
+    content: str | None = None,
+) -> dict:
+    """Update an existing user memory row by ID with strict user_id ownership."""
+    db = get_db()
+    existing_res = (
+        db.table("user_memories")
+        .select("*")
+        .eq("id", memory_id)
+        .eq("user_id", user_id)
+        .execute()
+    )
+    if not existing_res.data:
+        raise HTTPException(status_code=404, detail="Memory not found.")
+
+    update_payload: dict = {"updated_at": datetime.utcnow().isoformat()}
+    if category is not None and category.strip():
+        update_payload["category"] = category.strip().lower()
+    if title is not None:
+        clean_title = title.strip()
+        if not clean_title:
+            raise HTTPException(status_code=400, detail="Memory title cannot be empty.")
+        update_payload["key"] = clean_title
+    if content is not None:
+        clean_content = content.strip()
+        if not clean_content:
+            raise HTTPException(status_code=400, detail="Memory description cannot be empty.")
+        update_payload["value"] = clean_content
+
+    res = (
+        db.table("user_memories")
+        .update(update_payload)
+        .eq("id", memory_id)
+        .eq("user_id", user_id)
+        .execute()
+    )
+    if not res.data:
+        raise HTTPException(status_code=500, detail="Failed to update memory.")
+    return res.data[0]
+
+
+def delete_user_memory_item(user_id: str, memory_id: str) -> dict:
+    """Delete a user memory row by ID with strict user_id ownership."""
+    db = get_db()
+    res = (
+        db.table("user_memories")
+        .delete()
+        .eq("id", memory_id)
+        .eq("user_id", user_id)
+        .execute()
+    )
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Memory not found.")
+    return {"status": "success", "id": memory_id}
 
 def get_user_profile(user_id: str) -> str:
     db = get_db()

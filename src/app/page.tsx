@@ -14,6 +14,7 @@ import ChatWorkspace from "@/components/ChatWorkspace";
 import OverlayManager from "@/components/OverlayManager";
 import DesignDottedCanvas from "@/components/DesignDottedCanvas";
 import ChatPrintView from "@/components/ChatPrintView";
+import MemoryWorkspace from "@/components/MemoryWorkspace";
 
 // Extracted Hooks
 import useChatSessions from "@/hooks/useChatSessions";
@@ -41,6 +42,7 @@ import {
   createSessionShareLink,
   fetchSharedSession,
   cloneSharedSession,
+  UserMemoryItem,
 } from "@/lib/api";
 
 export default function Home() {
@@ -56,6 +58,8 @@ export default function Home() {
   const [sharedContextPercent, setSharedContextPercent] = useState(0);
   const [isSharedLoading, setIsSharedLoading] = useState(false);
   const [sharedLoadError, setSharedLoadError] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<"chat" | "memory">("chat");
+  const [userMemories, setUserMemories] = useState<UserMemoryItem[]>([]);
   const cloningShareRef = useRef<string | null>(null);
 
   const [showConnectModal, setShowConnectModal] = useState(false);
@@ -248,6 +252,8 @@ export default function Home() {
       chatSessions.setMessages([]);
       chatSessions.setCurrentSessionId(null);
       setIsChatActive(false);
+      setActiveView("chat");
+      setUserMemories([]);
       chatSessions.setChatTitle("Greeting");
       setUserName("");
       setUserAvatarUrl("");
@@ -530,6 +536,7 @@ export default function Home() {
     chatSessions.setMessages([]);
     chatSessions.setWorkspaceFiles({});
     setIsChatActive(false);
+    setActiveView("chat");
     chatSessions.setChatTitle("Greeting");
     chatSessions.setContextPercent(0);
     setActiveFile(null);
@@ -551,6 +558,7 @@ export default function Home() {
       attachmentsManager.setAttachments([]);
     }
     if (sessionId) {
+      setActiveView("chat");
       setIsChatActive(true);
       chatSessions.loadSessionHistory(sessionId, scrollToBottom);
     } else {
@@ -819,13 +827,27 @@ export default function Home() {
           isChatActive={isChatActive}
           userName={userName}
           userAvatarUrl={userAvatarUrl}
+          activeView={activeView}
+          onOpenMemory={() => setActiveView("memory")}
         />
       )}
 
       {/* === BACKGROUND LAYERS === */}
-      <DesignDottedCanvas active={true} isChatActive={isSharedReadOnly ? true : isChatActive} />
+      <DesignDottedCanvas
+        active={activeView === "chat"}
+        isChatActive={isSharedReadOnly ? true : isChatActive}
+      />
 
-      <main className="relative flex flex-col flex-grow items-center justify-between w-full h-full max-w-full overflow-hidden bg-transparent transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] z-10">
+      {activeView === "memory" && !isSharedReadOnly ? (
+        <main className="relative flex flex-col flex-grow w-full h-screen max-w-full overflow-hidden bg-transparent z-10">
+          <MemoryWorkspace
+            memories={userMemories}
+            setMemories={setUserMemories}
+            onToggleSidebar={() => setSidebarExpanded((prev) => !prev)}
+          />
+        </main>
+      ) : (
+        <main className="relative flex flex-col flex-grow items-center justify-between w-full h-full max-w-full overflow-hidden bg-transparent transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] z-10">
         <ChatHeader
           isChatActive={isSharedReadOnly ? !sharedLoadError : isChatActive}
           isExpanded={isExpanded}
@@ -961,7 +983,8 @@ export default function Home() {
             readOnly={isSharedReadOnly}
           />
         </div>
-      </main>
+        </main>
+      )}
 
       <OverlayManager
         moreModelsModalOpen={moreModelsModalOpen}
