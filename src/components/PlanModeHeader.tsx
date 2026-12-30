@@ -5,17 +5,23 @@ import React from "react";
 interface PlanModeHeaderProps {
   isPlanMode: boolean;
   isLightMode?: boolean;
+  compact?: boolean;
   children: React.ReactNode;
 }
 
-export default function PlanModeHeader({ isPlanMode, isLightMode = false, children }: PlanModeHeaderProps) {
+export default function PlanModeHeader({
+  isPlanMode,
+  isLightMode = false,
+  compact = false,
+  children,
+}: PlanModeHeaderProps) {
   return (
     <div
-      className="w-full max-w-[720px] relative"
+      className={compact ? "w-full relative" : "w-full max-w-[720px] relative"}
       // CRITICAL: always same padding/radius so children are never remounted
       style={{
         padding: "3px",
-        borderRadius: "31px",
+        borderRadius: compact ? "25px" : "31px",
         background: isPlanMode
           ? "linear-gradient(135deg, #6ab4ff 0%, #338CEC 40%, #1a6fd4 60%, #4fa8f8 100%)"
           : "transparent",

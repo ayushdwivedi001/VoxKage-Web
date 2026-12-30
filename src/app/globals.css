@@ -409,6 +409,24 @@ body {
   background-color: rgba(255, 255, 255, 0.08) !important;
 }
 
+/* Active navigation pill stays crisp on both collapsed light rail and dark hover/expanded sidebar */
+.light .sidebar-collapsed:not(:hover) button.sidebar-nav-active {
+  background-color: rgba(0, 0, 0, 0.1) !important;
+  color: #141413 !important;
+}
+
+.light .sidebar-collapsed:hover button.sidebar-nav-active,
+.light .sidebar-expanded button.sidebar-nav-active {
+  background-color: rgba(255, 255, 255, 0.12) !important;
+  color: #ffffff !important;
+}
+
+.light .sidebar-collapsed:hover button.sidebar-nav-active svg,
+.light .sidebar-expanded button.sidebar-nav-active svg {
+  color: #ffffff !important;
+  stroke: #ffffff !important;
+}
+
 @media print {
   @page {
     margin: 14mm 16mm;

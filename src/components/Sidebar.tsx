@@ -2,6 +2,7 @@
 
 import React, { useState, useRef, useEffect } from "react";
 import { saveSettingsProfile } from "@/lib/api";
+import { OutlinedVoxMascot } from "@/components/OutlinedVoxMascot";
 import {
   Clock,
   PanelLeft,
@@ -9,7 +10,6 @@ import {
   Search,
   Plus,
   MessageSquare,
-  Box,
   Brain,
   SlidersHorizontal,
   MoreHorizontal,
@@ -46,8 +46,9 @@ interface SidebarProps {
   isChatActive?: boolean;
   userName?: string;
   userAvatarUrl?: string;
-  activeView?: "chat" | "memory";
+  activeView?: "chat" | "memory" | "bots";
   onOpenMemory?: () => void;
+  onOpenBots?: () => void;
 }
 
 const SidebarTooltip = ({ children, text, show }: { children: React.ReactNode; text: string; show: boolean }) => {
@@ -83,6 +84,7 @@ export default function Sidebar({
   userAvatarUrl = "",
   activeView = "chat",
   onOpenMemory,
+  onOpenBots,
 }: SidebarProps) {
   const [activePopupSessionId, setActivePopupSessionId] = useState<string | null>(null);
   const [confirmDeleteSessionId, setConfirmDeleteSessionId] = useState<string | null>(null);
@@ -317,24 +319,35 @@ export default function Sidebar({
               )}
             </div>
 
-            {/* Navigation Links Section (Artifacts, Memory, Connect) */}
+            {/* Navigation Links Section (VoxBots, Memory, Connect) */}
             <nav className="flex flex-col gap-1 px-[6px] w-full">
-              {/* Artifacts Link */}
-              <SidebarTooltip text="Artifacts" show={!isExpanded}>
+              {/* VoxBots Link */}
+              <SidebarTooltip text="VoxBots" show={!isExpanded}>
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
+                    onOpenBots?.();
+                    autoCloseMobile();
                   }}
-                  className={`flex items-center rounded-xl text-zinc-400 hover:text-zinc-100 transition-colors duration-150 group text-left relative cursor-pointer ${
-                    isExpanded ? "w-full h-[36px] pl-[9px] hover:bg-white/5" : "w-[36px] h-[36px] justify-center hover:bg-white/10"
+                  className={`flex items-center rounded-xl transition-colors duration-150 group text-left relative cursor-pointer ${
+                    activeView === "bots"
+                      ? isExpanded
+                        ? "w-full h-[36px] pl-[9px] bg-white/10 text-white sidebar-nav-active"
+                        : "w-[36px] h-[36px] justify-center bg-white/15 text-white sidebar-nav-active"
+                      : isExpanded
+                      ? "w-full h-[36px] pl-[9px] text-zinc-400 hover:text-zinc-100 hover:bg-white/5"
+                      : "w-[36px] h-[36px] justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/10"
                   }`}
-                  aria-label="Artifacts"
+                  aria-label="VoxBots"
                 >
-                  <Box className="w-[18px] h-[18px] flex-shrink-0 transition-colors duration-150 group-hover:text-white" />
+                  <OutlinedVoxMascot
+                    className="w-[18px] h-[18px] flex-shrink-0 transition-colors duration-150 group-hover:text-white"
+                    strokeWidth={7.4}
+                  />
                   {isExpanded && (
                     <span className="ml-3.5 text-[14.5px] font-medium whitespace-nowrap">
-                      Artifacts
+                      VoxBots
                     </span>
                   )}
                 </button>
@@ -352,8 +365,8 @@ export default function Sidebar({
                   className={`flex items-center rounded-xl transition-colors duration-150 group text-left relative cursor-pointer ${
                     activeView === "memory"
                       ? isExpanded
-                        ? "w-full h-[36px] pl-[9px] bg-white/10 text-white"
-                        : "w-[36px] h-[36px] justify-center bg-white/15 [.light_&]:bg-black/10 text-white [.light_&]:text-[#141413]"
+                        ? "w-full h-[36px] pl-[9px] bg-white/10 text-white sidebar-nav-active"
+                        : "w-[36px] h-[36px] justify-center bg-white/15 text-white sidebar-nav-active"
                       : isExpanded
                       ? "w-full h-[36px] pl-[9px] text-zinc-400 hover:text-zinc-100 hover:bg-white/5"
                       : "w-[36px] h-[36px] justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/10"

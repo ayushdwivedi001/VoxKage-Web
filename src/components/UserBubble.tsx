@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef } from "react";
 import MessageAttachmentsRow, { parseMessageAttachments, Attachment } from "./MessageAttachmentsRow";
+import { HighlightedMentionText } from "./HighlightedMentionText";
 import { Copy, Edit3, Check } from "lucide-react";
 
 const USER_BUBBLE_MAX_H = 180;
@@ -125,7 +126,9 @@ export default function UserBubble({ messageId, content, onImageClick, onDocumen
                 whiteSpace: "pre-wrap",
               }}
             >
-              <div ref={innerRef}>{text}</div>
+              <div ref={innerRef}>
+                <HighlightedMentionText text={text} />
+              </div>
               {needsClamp && !expanded && (
                 <div
                   aria-hidden="true"

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useMemo } from "react";
 import { Plus, ChevronDown, ArrowUp, Square, X, CornerDownLeft, Zap, Compass } from "lucide-react";
 import ModelSelectorDropdown from "./ModelSelectorDropdown";
 import VariantSubPopup from "./VariantSubPopup";
@@ -11,6 +11,8 @@ import { Monitor, FileUp, Clock, Camera } from "lucide-react";
 import PDFHoverCard from "./PDFHoverCard";
 import PlanModeHeader from "./PlanModeHeader";
 import TaskListWidget, { TaskItem } from "./TaskListWidget";
+import { OutlinedVoxMascot } from "./OutlinedVoxMascot";
+import { VoxBot, formatBotHandle, useVoxBotsRegistry } from "@/lib/botsRegistry";
 
 interface ModelOption {
   name: string;
@@ -44,10 +46,40 @@ interface PromptInputProps {
   onRemoveEditingFile?: () => void;
   isSession?: boolean;
   hideBoxStyling?: boolean;
+  compact?: boolean;
+  placeholder?: string;
+  availableBots?: VoxBot[];
   buildMode?: "Work" | "Plan";
   setBuildMode?: (mode: "Work" | "Plan") => void;
   tasks?: TaskItem[];
 }
+
+type ActiveTrigger =
+  | {
+      type: "command";
+      query: string;
+      startOffset: number;
+      endOffset: number;
+      node: Text;
+    }
+  | {
+      type: "mention";
+      query: string;
+      startOffset: number;
+      endOffset: number;
+      node: Text;
+    };
+
+type BrowserCaptureControllerCtor = new () => {
+  setFocusBehavior?: (behavior: string) => void;
+};
+
+const SLASH_COMMANDS = ["/goal", "/drill", "/schedule"] as const;
+const COMMAND_NAMES: Record<string, string> = {
+  "/goal": "Goal",
+  "/drill": "Drill",
+  "/schedule": "Schedule",
+};
 
 export default function PromptInput({
   onSubmit,
@@ -73,13 +105,23 @@ export default function PromptInput({
   onRemoveEditingFile,
   isSession = false,
   hideBoxStyling = false,
+  compact = false,
+  placeholder,
+  availableBots,
   buildMode: buildModeProp = "Work",
   setBuildMode: setBuildModeProp,
   tasks = [],
 }: PromptInputProps) {
+  const { mentionableBots } = useVoxBotsRegistry();
+  const resolvedBots = useMemo(
+    () => (availableBots && availableBots.length > 0 ? availableBots : mentionableBots),
+    [availableBots, mentionableBots]
+  );
+
   const [value, setValue] = useState("");
   const [isFocused, setIsFocused] = useState(false);
   const [isLightMode, setIsLightMode] = useState(false);
+  const [activeTrigger, setActiveTrigger] = useState<ActiveTrigger | null>(null);
 
   // Fallback local mode state if parent didn't pass state
   const [localBuildMode, setLocalBuildMode] = useState<"Work" | "Plan">(() => {
@@ -210,16 +252,19 @@ export default function PromptInput({
       }
 
       // Desktop: screen capture flow
-      const CaptureControllerClass = (window as any).CaptureController || (globalThis as any).CaptureController;
+      const win = window as Window & { CaptureController?: BrowserCaptureControllerCtor };
+      const gbl = globalThis as typeof globalThis & { CaptureController?: BrowserCaptureControllerCtor };
+      const CaptureControllerClass = win.CaptureController || gbl.CaptureController;
       const controller = CaptureControllerClass ? new CaptureControllerClass() : null;
 
-      const stream = await navigator.mediaDevices.getDisplayMedia({
+      const displayOptions: DisplayMediaStreamOptions & { controller?: unknown } = {
         video: { displaySurface: "browser" },
         audio: false,
         ...(controller ? { controller } : {}),
-      } as any);
+      };
+      const stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
 
-      if (controller && "setFocusBehavior" in controller) {
+      if (controller && controller.setFocusBehavior) {
         try {
           controller.setFocusBehavior("no-focus-change");
         } catch (focusErr) {
@@ -271,84 +316,142 @@ export default function PromptInput({
   };
 
 
-  // --- / Commands Popup States ---
-  const commands = ["/goal", "/drill", "/schedule"];
-  const COMMAND_NAMES: Record<string, string> = {
-    "/goal": "Goal",
-    "/drill": "Drill",
-    "/schedule": "Schedule",
-  };
+  // --- / Commands & @ Mentions Popup States ---
   const [selectedIndex, setSelectedIndex] = useState(0);
 
-  // --- Selection helpers for ContentEditable ---
-  const saveSelection = (containerEl: HTMLElement) => {
-    const selection = window.getSelection();
-    if (!selection || selection.rangeCount === 0) return null;
-    const range = selection.getRangeAt(0);
-    const preSelectionRange = range.cloneRange();
-    preSelectionRange.selectNodeContents(containerEl);
-    preSelectionRange.setEnd(range.startContainer, range.startOffset);
-    const start = preSelectionRange.toString().length;
-    return {
-      start: start,
-      end: start + range.toString().length,
-    };
-  };
-
-  const restoreSelection = (containerEl: HTMLElement, savedSel: { start: number; end: number }) => {
-    const selection = window.getSelection();
-    if (!selection) return;
-    let charIndex = 0;
-    const range = document.createRange();
-    range.setStart(containerEl, 0);
-    range.collapse(true);
-    const nodeStack: Node[] = [containerEl];
-    let node: Node | undefined;
-    let foundStart = false;
-    let stop = false;
-
-    while (!stop && (node = nodeStack.pop())) {
-      if (node.nodeType === Node.TEXT_NODE) {
-        const nextCharIndex = charIndex + (node.textContent?.length || 0);
-        if (!foundStart && savedSel.start >= charIndex && savedSel.start <= nextCharIndex) {
-          range.setStart(node, savedSel.start - charIndex);
-          foundStart = true;
-        }
-        if (foundStart && savedSel.end >= charIndex && savedSel.end <= nextCharIndex) {
-          range.setEnd(node, savedSel.end - charIndex);
-          stop = true;
-        }
-        charIndex = nextCharIndex;
-      } else {
-        let i = node.childNodes.length;
-        while (i--) {
-          nodeStack.push(node.childNodes[i]);
-        }
+  // Cleanly strip phantom <br> nodes left after Backspace/Delete so placeholder returns reliably
+  const normalizeEditorValue = (el: HTMLElement): string => {
+    const hasChip = Boolean(el.querySelector("[data-vox-chip]"));
+    const strippedText = (el.textContent || "").replace(/[\r\n\u200B]/g, "");
+    if (!hasChip && strippedText.length === 0) {
+      if (el.innerHTML !== "") {
+        el.innerHTML = "";
       }
+      return "";
     }
-
-    selection.removeAllRanges();
-    selection.addRange(range);
+    return (el.innerText || "").replace(/\u200B/g, "");
   };
 
-  const getActiveCommandQuery = (text: string) => {
-    if (!text) return null;
-    const words = text.split(/\s+/);
-    const lastWord = words[words.length - 1];
-    if (lastWord.startsWith("/") && lastWord.length > 0) {
-      return lastWord;
+  // Detect active /command or @mention trigger right at the current caret position (anywhere in text)
+  const getCaretTrigger = (el: HTMLElement): ActiveTrigger | null => {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return null;
+    const range = sel.getRangeAt(0);
+    if (!range.collapsed || !el.contains(range.startContainer)) return null;
+    if (range.startContainer.nodeType !== Node.TEXT_NODE) return null;
+
+    const textNode = range.startContainer as Text;
+    const beforeCaret = (textNode.textContent || "").slice(0, range.startOffset);
+
+    const mentionMatch = beforeCaret.match(/(?:^|[\s\u00A0])(@[^\s@/]*)$/);
+    if (mentionMatch) {
+      const token = mentionMatch[1];
+      return {
+        type: "mention",
+        query: token,
+        startOffset: range.startOffset - token.length,
+        endOffset: range.startOffset,
+        node: textNode,
+      };
     }
+
+    const commandMatch = beforeCaret.match(/(?:^|[\s\u00A0])(\/[^\s@/]*)$/);
+    if (commandMatch) {
+      const token = commandMatch[1];
+      return {
+        type: "command",
+        query: token,
+        startOffset: range.startOffset - token.length,
+        endOffset: range.startOffset,
+        node: textNode,
+      };
+    }
+
     return null;
   };
 
-  const query = getActiveCommandQuery(value);
-  const filtered = query ? commands.filter((c) => c.toLowerCase().startsWith(query.toLowerCase())) : [];
-  const showPopup = query !== null && filtered.length > 0;
+  const replaceTokenWithChip = (
+    el: HTMLElement,
+    textNode: Text,
+    startOffset: number,
+    endOffset: number,
+    chipText: string,
+    colorHex: string,
+    chipKind: "command" | "mention",
+    appendNbsp: boolean
+  ) => {
+    if (!el.contains(textNode)) return;
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.setStart(textNode, startOffset);
+    range.setEnd(textNode, endOffset);
+    range.deleteContents();
 
-  // Reset selection index when filtered list changes
-  useEffect(() => {
-    setSelectedIndex(0);
-  }, [filtered.length]);
+    const span = document.createElement("span");
+    span.contentEditable = "false";
+    span.setAttribute("data-vox-chip", chipKind);
+    span.setAttribute("style", `color: ${colorHex}; font-family: serif; font-weight: normal; user-select: none;`);
+    span.className = "font-serif select-none";
+    span.textContent = chipText;
+
+    const frag = document.createDocumentFragment();
+    frag.appendChild(span);
+
+    let caretAnchor: Node = span;
+    if (appendNbsp) {
+      const spaceNode = document.createTextNode("\u00A0");
+      frag.appendChild(spaceNode);
+      caretAnchor = spaceNode;
+    }
+
+    range.insertNode(frag);
+
+    if (sel) {
+      const nextRange = document.createRange();
+      if (caretAnchor.nodeType === Node.TEXT_NODE) {
+        nextRange.setStart(caretAnchor, caretAnchor.textContent?.length || 1);
+        nextRange.setEnd(caretAnchor, caretAnchor.textContent?.length || 1);
+      } else {
+        nextRange.setStartAfter(caretAnchor);
+        nextRange.setEndAfter(caretAnchor);
+      }
+      sel.removeAllRanges();
+      sel.addRange(nextRange);
+    }
+  };
+
+  const syncTriggerAtCaret = (el: HTMLElement) => {
+    const trigger = getCaretTrigger(el);
+    setActiveTrigger((prev) => {
+      if (
+        prev?.type !== trigger?.type ||
+        prev?.query !== trigger?.query ||
+        prev?.startOffset !== trigger?.startOffset
+      ) {
+        setSelectedIndex(0);
+      }
+      return trigger;
+    });
+  };
+
+  const filteredCommands = useMemo(() => {
+    if (activeTrigger?.type !== "command") return [];
+    const q = activeTrigger.query.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.toLowerCase().startsWith(q));
+  }, [activeTrigger]);
+
+  const filteredMentions = useMemo(() => {
+    if (activeTrigger?.type !== "mention") return [];
+    const q = activeTrigger.query.slice(1).toLowerCase();
+    return resolvedBots.filter((bot) => {
+      const handle = formatBotHandle(bot.name).toLowerCase();
+      return handle.slice(1).includes(q) || bot.role.toLowerCase().includes(q);
+    });
+  }, [activeTrigger, resolvedBots]);
+
+  const showCommandPopup = activeTrigger?.type === "command" && filteredCommands.length > 0;
+  const showMentionPopup = activeTrigger?.type === "mention" && filteredMentions.length > 0;
+  const showPopup = showCommandPopup || showMentionPopup;
 
   // Click outside listener for main dropdown
   useEffect(() => {
@@ -435,13 +538,14 @@ export default function PromptInput({
     if (resizeRafRef.current) {
       cancelAnimationFrame(resizeRafRef.current);
     }
+    const maxHeight = compact ? 150 : 220;
+    const minHeight = compact ? 22 : 28;
     resizeRafRef.current = requestAnimationFrame(() => {
       const editor = editorRef.current;
       if (editor) {
         editor.style.height = "auto";
         const scrollHeight = editor.scrollHeight;
-        const maxHeight = 220; // Maximum height in pixels before showing scrollbar
-        const newHeight = scrollHeight > maxHeight ? maxHeight : Math.max(28, scrollHeight);
+        const newHeight = scrollHeight > maxHeight ? maxHeight : Math.max(minHeight, scrollHeight);
         
         editor.style.height = `${newHeight}px`;
         editor.style.overflowY = scrollHeight > maxHeight ? "auto" : "hidden";
@@ -475,7 +579,7 @@ export default function PromptInput({
 
   const handleSubmit = () => {
     const el = editorRef.current;
-    const rawText = el ? (el.innerText || "") : value;
+    const rawText = el ? normalizeEditorValue(el) : value;
     if (rawText.trim().length > 0) {
       let finalValue = rawText.trim();
       // If it starts with Goal, Schedule, or Drill, prefix with slash for the backend
@@ -489,6 +593,7 @@ export default function PromptInput({
       if (el) {
         el.innerHTML = "";
       }
+      setActiveTrigger(null);
       setValue("");
     }
   };
@@ -497,28 +602,41 @@ export default function PromptInput({
     const el = editorRef.current;
     if (!el) return;
 
-    const text = el.innerText || "";
-    setValue(text);
+    // Auto-highlight typed slash command or known @bot handle followed by space directly inside active text node
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      if (range.collapsed && el.contains(range.startContainer) && range.startContainer.nodeType === Node.TEXT_NODE) {
+        const textNode = range.startContainer as Text;
+        const beforeCaret = (textNode.textContent || "").slice(0, range.startOffset);
 
-    // Format typed commands like /goal, /schedule, /drill ONLY when followed by space or newline in-place
-    const rawHtml = el.innerHTML;
-    const commandRegex = /(^|>|\s)(\/(?:goal|drill|schedule))(\s|&nbsp;|<br>)/gi;
-
-    if (commandRegex.test(rawHtml)) {
-      const savedSel = saveSelection(el);
-      const newHtml = rawHtml.replace(commandRegex, (match, p1, p2, p3) => {
-        const rawCmd = p2.replace(/^\//, "").toLowerCase();
-        const displayName = COMMAND_NAMES[`/${rawCmd}`] || (rawCmd.charAt(0).toUpperCase() + rawCmd.slice(1));
-        const space = p3 === "&nbsp;" || p3 === " " ? "&nbsp;" : p3;
-        return `${p1}<span contenteditable="false" style="color: #4A99EE; font-family: serif; font-weight: normal; user-select: none;" class="font-serif select-none">${displayName}</span>${space}`;
-      });
-      el.innerHTML = newHtml;
-      if (savedSel) {
-        const adjusted = Math.max(0, savedSel.start - 1);
-        restoreSelection(el, { start: adjusted, end: adjusted });
+        const cmdDone = beforeCaret.match(/(?:^|[\s\u00A0])(\/(?:goal|drill|schedule))([\s\u00A0])$/i);
+        if (cmdDone) {
+          const rawCmd = cmdDone[1].toLowerCase();
+          const displayName = COMMAND_NAMES[rawCmd] || rawCmd.slice(1);
+          const startIdx = range.startOffset - cmdDone[1].length - cmdDone[2].length;
+          const endIdx = range.startOffset - cmdDone[2].length;
+          replaceTokenWithChip(el, textNode, startIdx, endIdx, displayName, "#4A99EE", "command", false);
+        } else {
+          const mentionDone = beforeCaret.match(/(?:^|[\s\u00A0])(@[A-Za-z0-9_.-]+)([\s\u00A0])$/);
+          if (mentionDone) {
+            const matchedBot = resolvedBots.find(
+              (b) => formatBotHandle(b.name).toLowerCase() === mentionDone[1].toLowerCase()
+            );
+            if (matchedBot) {
+              const handle = formatBotHandle(matchedBot.name);
+              const startIdx = range.startOffset - mentionDone[1].length - mentionDone[2].length;
+              const endIdx = range.startOffset - mentionDone[2].length;
+              replaceTokenWithChip(el, textNode, startIdx, endIdx, handle, "#3A91EE", "mention", false);
+            }
+          }
+        }
       }
-      setValue(el.innerText || "");
     }
+
+    const cleaned = normalizeEditorValue(el);
+    setValue(cleaned);
+    syncTriggerAtCaret(el);
     adjustHeight();
   };
 
@@ -545,7 +663,8 @@ export default function PromptInput({
     const text = e.clipboardData.getData("text/plain");
     document.execCommand("insertText", false, text);
     if (editorRef.current) {
-      setValue(editorRef.current.innerText || "");
+      setValue(normalizeEditorValue(editorRef.current));
+      syncTriggerAtCaret(editorRef.current);
     }
     adjustHeight();
   };
@@ -556,66 +675,85 @@ export default function PromptInput({
 
     const rawCmd = command.replace(/^\//, "").toLowerCase();
     const displayName = COMMAND_NAMES[`/${rawCmd}`] || (rawCmd.charAt(0).toUpperCase() + rawCmd.slice(1));
-    const spanHtml = `<span contenteditable="false" style="color: #4A99EE; font-family: serif; font-weight: normal; user-select: none;" class="font-serif select-none">${displayName}</span>&nbsp;`;
 
-    // Replace the /query from selection
-    const sel = window.getSelection();
-    if (sel && sel.rangeCount > 0) {
-      const range = sel.getRangeAt(0);
-      const textNode = range.startContainer;
-      if (textNode && textNode.nodeType === Node.TEXT_NODE) {
-        const textVal = textNode.textContent || "";
-        const lastSlashIdx = textVal.lastIndexOf("/");
-        if (lastSlashIdx !== -1) {
-          range.setStart(textNode, lastSlashIdx);
-          range.setEnd(textNode, range.endOffset);
-          range.deleteContents();
-
-          const tempDiv = document.createElement("div");
-          tempDiv.innerHTML = spanHtml;
-          const frag = document.createDocumentFragment();
-          let child: Node | null;
-          let lastNode: Node | null = null;
-          while ((child = tempDiv.firstChild)) {
-            lastNode = frag.appendChild(child);
-          }
-          range.insertNode(frag);
-          if (lastNode) {
-            range.setStartAfter(lastNode);
-            range.setEndAfter(lastNode);
-            sel.removeAllRanges();
-            sel.addRange(range);
+    const trigger = activeTrigger?.type === "command" ? activeTrigger : getCaretTrigger(el);
+    if (trigger && el.contains(trigger.node)) {
+      replaceTokenWithChip(el, trigger.node, trigger.startOffset, trigger.endOffset, displayName, "#4A99EE", "command", true);
+    } else {
+      el.focus();
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        if (r.startContainer.nodeType === Node.TEXT_NODE) {
+          const tn = r.startContainer as Text;
+          const idx = (tn.textContent || "").lastIndexOf("/");
+          if (idx !== -1) {
+            replaceTokenWithChip(el, tn, idx, r.endOffset, displayName, "#4A99EE", "command", true);
           }
         }
       }
-    } else {
-      el.innerHTML = el.innerHTML + spanHtml;
     }
 
-    const currentText = el.innerText || "";
-    setValue(currentText);
+    setValue(normalizeEditorValue(el));
+    setActiveTrigger(null);
+    adjustHeight();
+  };
+
+  const handleSelectMention = (bot: VoxBot) => {
+    const el = editorRef.current;
+    if (!el) return;
+
+    const handle = formatBotHandle(bot.name);
+    const trigger = activeTrigger?.type === "mention" ? activeTrigger : getCaretTrigger(el);
+    if (trigger && el.contains(trigger.node)) {
+      replaceTokenWithChip(el, trigger.node, trigger.startOffset, trigger.endOffset, handle, "#3A91EE", "mention", true);
+    } else {
+      el.focus();
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        if (r.startContainer.nodeType === Node.TEXT_NODE) {
+          const tn = r.startContainer as Text;
+          const idx = (tn.textContent || "").lastIndexOf("@");
+          if (idx !== -1) {
+            replaceTokenWithChip(el, tn, idx, r.endOffset, handle, "#3A91EE", "mention", true);
+          }
+        }
+      }
+    }
+
+    setValue(normalizeEditorValue(el));
+    setActiveTrigger(null);
     adjustHeight();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (showPopup) {
+      const listLen = showMentionPopup ? filteredMentions.length : filteredCommands.length;
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSelectedIndex((prev) => (prev + 1) % filtered.length);
+        setSelectedIndex((prev) => (prev + 1) % listLen);
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        setSelectedIndex((prev) => (prev - 1 + filtered.length) % filtered.length);
+        setSelectedIndex((prev) => (prev - 1 + listLen) % listLen);
         return;
       }
       if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
-        handleSelectCommand(filtered[selectedIndex]);
+        if (showMentionPopup) {
+          const bot = filteredMentions[selectedIndex] || filteredMentions[0];
+          if (bot) handleSelectMention(bot);
+        } else {
+          const cmd = filteredCommands[selectedIndex] || filteredCommands[0];
+          if (cmd) handleSelectCommand(cmd);
+        }
         return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        setActiveTrigger(null);
         return;
       }
     }
@@ -631,18 +769,36 @@ export default function PromptInput({
     }
   };
 
+  const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const el = editorRef.current;
+    if (!el) return;
+    if (e.key === "Backspace" || e.key === "Delete") {
+      const cleaned = normalizeEditorValue(el);
+      if (cleaned !== value) {
+        setValue(cleaned);
+      }
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Escape") {
+      syncTriggerAtCaret(el);
+    }
+  };
+
+  const resolvedPlaceholder = placeholder || "Ask VoxKage, type / for commands, @ for agents";
+  const showPlaceholder = value.replace(/[\r\n\u200B]/g, "").length === 0;
   const hasText = value.trim().length > 0;
 
   return (
-    <PlanModeHeader isPlanMode={buildMode === "Plan"} isLightMode={isLightMode}>
+    <PlanModeHeader isPlanMode={buildMode === "Plan"} isLightMode={isLightMode} compact={compact}>
       <TaskListWidget tasks={tasks} isLightMode={isLightMode} />
-      <div className={`w-full p-5 pb-4 flex flex-col relative transition-all duration-500 ease-out ${
+      <div className={`w-full flex flex-col relative transition-all duration-500 ease-out ${
+        compact ? "px-4 py-3 pb-2.5" : "p-5 pb-4"
+      } ${
         hideBoxStyling
           ? "bg-transparent border-t border-white/10"
-          : "rounded-[28px] fluid-glass-box-frosty"
+          : `${compact ? "rounded-[22px]" : "rounded-[28px]"} fluid-glass-box-frosty`
       }`}>
       {/* / Commands Popup */}
-      {showPopup && (
+      {showCommandPopup && (
         <div 
           className="absolute bottom-full left-0 right-0 mb-3 fluid-glass-popup rounded-2xl overflow-hidden z-50 animate-fadeIn"
           style={{
@@ -654,11 +810,12 @@ export default function PromptInput({
             <span className="text-[10px] text-zinc-500 font-sans">Use arrow keys & enter to select</span>
           </div>
           <div className="flex flex-col max-h-[220px] overflow-y-auto p-1.5 custom-scrollbar">
-            {filtered.map((cmd, idx) => {
+            {filteredCommands.map((cmd, idx) => {
               const isSelected = idx === selectedIndex;
               return (
                 <div
                   key={cmd}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => handleSelectCommand(cmd)}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   className={`flex items-center justify-between px-3.5 py-2.5 rounded-xl text-[14.5px] cursor-pointer transition-all duration-150 ${
@@ -670,6 +827,61 @@ export default function PromptInput({
                   <span className="font-mono font-medium">{cmd}</span>
                   {isSelected && (
                     <CornerDownLeft className="w-3.5 h-3.5 text-blue-400 stroke-[2.5] animate-pulse" />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* @ Agent Mentions Popup */}
+      {showMentionPopup && (
+        <div
+          className="absolute bottom-full left-0 right-0 mb-3 fluid-glass-popup rounded-2xl overflow-hidden z-50 animate-fadeIn"
+          style={{
+            width: "100%",
+          }}
+        >
+          <div className="px-4 py-2 border-b border-white/10 flex justify-between items-center select-none bg-white/[0.03]">
+            <span className="text-[11px] font-mono text-zinc-400 uppercase tracking-wider">Mention Agent</span>
+            <span className="text-[10px] text-zinc-500 font-sans">Use arrow keys & enter to select</span>
+          </div>
+          <div className="flex flex-col max-h-[220px] overflow-y-auto p-1.5 custom-scrollbar">
+            {filteredMentions.map((bot, idx) => {
+              const isSelected = idx === selectedIndex;
+              const handle = formatBotHandle(bot.name);
+              return (
+                <div
+                  key={bot.id}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleSelectMention(bot)}
+                  onMouseEnter={() => setSelectedIndex(idx)}
+                  className={`flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl text-[14px] cursor-pointer transition-all duration-150 ${
+                    isSelected
+                      ? "bg-white/10 border border-white/20 text-white shadow-sm"
+                      : "border border-transparent text-zinc-300 hover:bg-white/5 hover:text-zinc-100"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-6 h-6 rounded-full flex items-center justify-center border border-zinc-700 bg-zinc-900/90 text-zinc-200 flex-shrink-0">
+                      {bot.isSystem ? (
+                        <OutlinedVoxMascot className="w-3.5 h-3.5" strokeWidth={6.5} />
+                      ) : (
+                        <span className="text-[10px] font-mono font-medium">
+                          {handle.slice(1, 3).toUpperCase()}
+                        </span>
+                      )}
+                    </div>
+                    <span className="font-serif font-medium text-[#3A91EE] flex-shrink-0">
+                      {handle}
+                    </span>
+                    <span className="text-[12px] text-zinc-400 truncate">
+                      {bot.role}
+                    </span>
+                  </div>
+                  {isSelected && (
+                    <CornerDownLeft className="w-3.5 h-3.5 text-[#3A91EE] stroke-[2.5] flex-shrink-0" />
                   )}
                 </div>
               );
@@ -800,11 +1012,17 @@ export default function PromptInput({
         </div>
       )}
 
-      {/* Input Field with ContentEditable for Rich Inline Commands */}
-      <div className="relative w-full min-h-[28px]">
-        {value.length === 0 && (
-          <div className="absolute top-0 left-0 text-zinc-400/60 [.light_&]:text-[#8e8b82] font-sans text-[16px] md:text-[17px] leading-[1.55] pointer-events-none select-none">
-            Ask VoxKage, type / for commands
+      {/* Input Field with ContentEditable for Rich Inline Commands & @Agent Mentions */}
+      <div className={`relative w-full ${compact ? "min-h-[22px]" : "min-h-[28px]"}`}>
+        {showPlaceholder && (
+          <div
+            className={`absolute top-0 left-0 text-zinc-400/60 [.light_&]:text-[#8e8b82] font-sans pointer-events-none select-none truncate max-w-full ${
+              compact
+                ? "text-[14.5px] md:text-[15px] leading-[22px]"
+                : "text-[16px] md:text-[17px] leading-[1.55]"
+            }`}
+          >
+            {resolvedPlaceholder}
           </div>
         )}
 
@@ -816,10 +1034,18 @@ export default function PromptInput({
           data-gramm="false"
           onInput={handleInput}
           onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
+          onClick={() => {
+            if (editorRef.current) syncTriggerAtCaret(editorRef.current);
+          }}
           onFocus={() => setIsFocused(true)}
           onBlur={() => setIsFocused(false)}
           onPaste={handlePaste}
-          className="w-full bg-transparent border-none outline-none focus:outline-none focus:ring-0 text-zinc-100 [.light_&]:text-[#141413] caret-blue-400 [.light_&]:caret-[#141413] font-sans text-[16px] md:text-[17px] leading-[1.55] p-0 m-0 border-0 custom-scrollbar relative z-10 prompt-textarea min-h-[28px] max-h-[220px] overflow-y-auto whitespace-pre-wrap break-words"
+          className={`w-full bg-transparent border-none outline-none focus:outline-none focus:ring-0 text-zinc-100 [.light_&]:text-[#141413] caret-blue-400 [.light_&]:caret-[#141413] font-sans p-0 m-0 border-0 custom-scrollbar relative z-10 overflow-y-auto whitespace-pre-wrap break-words ${
+            compact
+              ? "prompt-textarea-compact text-[14.5px] md:text-[15px] leading-[22px] min-h-[22px] max-h-[150px]"
+              : "prompt-textarea text-[16px] md:text-[17px] leading-[1.55] min-h-[28px] max-h-[220px]"
+          }`}
           style={{
             wordBreak: "break-word",
             overflowWrap: "break-word",
@@ -830,7 +1056,7 @@ export default function PromptInput({
       </div>
 
       {/* Bottom Actions Bar */}
-      <div className="flex items-center justify-between mt-4 pt-1 w-full border-t border-transparent">
+      <div className={`flex items-center justify-between w-full border-t border-transparent ${compact ? "mt-2.5 pt-0.5" : "mt-4 pt-1"}`}>
         {/* Left Side: Plus Button */}
         <div className="relative">
           <button
@@ -1137,6 +1363,19 @@ export default function PromptInput({
           font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
           font-size: 17px !important;
           line-height: 27.625px !important;
+          padding: 0px !important;
+          margin: 0px !important;
+          border: 0px !important;
+          letter-spacing: normal !important;
+          word-break: break-word !important;
+          white-space: pre-wrap !important;
+          overflow-wrap: break-word !important;
+          box-sizing: border-box !important;
+        }
+        .prompt-textarea-compact {
+          font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif !important;
+          font-size: 15px !important;
+          line-height: 22px !important;
           padding: 0px !important;
           margin: 0px !important;
           border: 0px !important;

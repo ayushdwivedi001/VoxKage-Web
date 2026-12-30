@@ -15,6 +15,7 @@ import OverlayManager from "@/components/OverlayManager";
 import DesignDottedCanvas from "@/components/DesignDottedCanvas";
 import ChatPrintView from "@/components/ChatPrintView";
 import MemoryWorkspace from "@/components/MemoryWorkspace";
+import VoxBotsWorkspace from "@/components/VoxBotsWorkspace";
 
 // Extracted Hooks
 import useChatSessions from "@/hooks/useChatSessions";
@@ -58,7 +59,7 @@ export default function Home() {
   const [sharedContextPercent, setSharedContextPercent] = useState(0);
   const [isSharedLoading, setIsSharedLoading] = useState(false);
   const [sharedLoadError, setSharedLoadError] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<"chat" | "memory">("chat");
+  const [activeView, setActiveView] = useState<"chat" | "memory" | "bots">("chat");
   const [userMemories, setUserMemories] = useState<UserMemoryItem[]>([]);
   const cloningShareRef = useRef<string | null>(null);
 
@@ -829,6 +830,7 @@ export default function Home() {
           userAvatarUrl={userAvatarUrl}
           activeView={activeView}
           onOpenMemory={() => setActiveView("memory")}
+          onOpenBots={() => setActiveView("bots")}
         />
       )}
 
@@ -844,6 +846,26 @@ export default function Home() {
             memories={userMemories}
             setMemories={setUserMemories}
             onToggleSidebar={() => setSidebarExpanded((prev) => !prev)}
+          />
+        </main>
+      ) : activeView === "bots" && !isSharedReadOnly ? (
+        <main className="relative flex flex-col flex-grow w-full h-screen max-w-full overflow-hidden bg-transparent z-10">
+          <VoxBotsWorkspace
+            onToggleSidebar={() => setSidebarExpanded((prev) => !prev)}
+            selectedModel={selectedModel}
+            setSelectedModel={setSelectedModel}
+            selectedVariant={selectedVariant}
+            setSelectedVariant={setSelectedVariant}
+            modelsList={modelsList}
+            onOpenMoreModels={() => setMoreModelsModalOpen(true)}
+            attachments={attachmentsManager.attachments}
+            uploadingStates={attachmentsManager.uploadingStates}
+            onUpload={attachmentsManager.handleUploadAttachment}
+            onRemoveAttachment={attachmentsManager.handleRemoveAttachment}
+            onPreviewImage={handlePreviewImage}
+            onPreviewDocument={setZoomDocument}
+            buildMode={agentCompletion.buildMode}
+            setBuildMode={agentCompletion.setBuildMode}
           />
         </main>
       ) : (

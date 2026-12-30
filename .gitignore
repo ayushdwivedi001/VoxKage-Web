@@ -59,6 +59,7 @@ bridge_stdout.log
 
 # Scratch
 scratch/
+vision.md
 
 # typescript
 *.tsbuildinfo
