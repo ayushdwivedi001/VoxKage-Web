@@ -33,6 +33,7 @@ import {
   renderFormattedContent
 } from "@/lib/chatHelpers";
 import { extractDomain, getFaviconUrl } from "@/lib/toolFormatters";
+import { OutlinedVoxMascot } from "./OutlinedVoxMascot";
 import PlanOutputCard from "./PlanOutputCard";
 import FileListItem from "./FileListItem";
 import ImageCarousel from "./ImageCarousel";
@@ -593,6 +594,7 @@ interface AssistantResponseBubbleProps {
   onSendPrompt?: (prompt: string) => void;
   onProceedPlan?: (title: string, comments: string[]) => void;
   readOnly?: boolean;
+  showVoxKageBadge?: boolean;
 }
 
 export default function AssistantResponseBubble({
@@ -608,6 +610,7 @@ export default function AssistantResponseBubble({
   onSendPrompt,
   onProceedPlan,
   readOnly = false,
+  showVoxKageBadge = false,
 }: AssistantResponseBubbleProps) {
   const [isThoughtsExpanded, setIsThoughtsExpanded] = useState(false);
   const [scheduleState, setScheduleState] = useState<"pending" | "success" | "cancelled" | null>(null);
@@ -856,7 +859,7 @@ export default function AssistantResponseBubble({
       {
         id: `thought-raw-${msg.id}`,
         label: "Thought Process",
-        shortLabel: "VoxKage is thinking...",
+        shortLabel: `${msg.senderAgent || "VoxKage"} is thinking...`,
         status: msg.status === "thinking" ? "pending" : "success",
         type: "thought",
         thoughtText: effectiveThinking,
@@ -1056,7 +1059,7 @@ export default function AssistantResponseBubble({
     if (activeStep && activeStep.status === "pending") {
       displayLabel = activeStep.shortLabel || activeStep.label;
     } else if (hasActualThoughts || effectiveThinking) {
-      displayLabel = `VoxKage is thinking${dots}`;
+      displayLabel = `${msg.senderAgent || "VoxKage"} is thinking${dots}`;
     } else {
       displayLabel = activeWord;
     }
@@ -1069,6 +1072,36 @@ export default function AssistantResponseBubble({
 
   return (
     <div className="flex flex-col items-start w-full">
+      {/* --- Agent Attribution Badge (@Manager or VoxKage in shared bot room) --- */}
+      {msg.senderAgent ? (
+        <div className="flex items-center gap-1.5 mb-1.5 select-none">
+          <div
+            className={`w-5 h-5 rounded-full flex items-center justify-center border ${
+              isLightMode
+                ? "border-[#C3C2B7] bg-[#EFE9DE] text-[#141413]"
+                : "border-zinc-700 bg-[#121218] text-zinc-200"
+            }`}
+          >
+            <OutlinedVoxMascot className="w-3 h-3" strokeWidth={6.5} />
+          </div>
+          <span className="text-[12.5px] font-serif font-medium text-[#3A91EE]">
+            {msg.senderAgent}
+          </span>
+        </div>
+      ) : showVoxKageBadge ? (
+        <div className="flex items-center gap-1.5 mb-1.5 select-none">
+          <span
+            className={`text-[11.5px] font-sans font-medium px-2 py-0.5 rounded-md border ${
+              isLightMode
+                ? "border-[#C3C2B7] bg-[#EFE9DE] text-[#3D3D3A]"
+                : "border-zinc-800 bg-[#121218] text-zinc-400"
+            }`}
+          >
+            VoxKage
+          </span>
+        </div>
+      ) : null}
+
       {/* --- Clickable Thinking Accordion Header --- */}
       <div className="flex flex-col mb-1.5 w-full">
         {shouldShowAccordion && (

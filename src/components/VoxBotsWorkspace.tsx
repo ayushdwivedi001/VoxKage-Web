@@ -7,19 +7,24 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  History,
   ListTodo,
   Lock,
   PanelLeft,
   Plus,
   Search,
-  ShieldCheck,
   Trash2,
   X,
 } from "lucide-react";
 import { OutlinedVoxMascot } from "@/components/OutlinedVoxMascot";
 import PromptInput from "@/components/PromptInput";
+import UserBubble from "@/components/UserBubble";
+import AssistantResponseBubble from "@/components/AssistantResponseBubble";
+import BotSessionsDrawer, { BotSessionRecord } from "@/components/BotSessionsDrawer";
 import { HighlightedMentionText } from "@/components/HighlightedMentionText";
 import { Attachment } from "@/components/MessageAttachmentsRow";
+import { Message } from "@/lib/chatHelpers";
+import { TaskItem } from "@/components/TaskListWidget";
 import {
   BotLifecycle,
   BotPreviewMessage,
@@ -55,6 +60,35 @@ interface VoxBotsWorkspaceProps {
   onPreviewDocument?: (file: Attachment) => void;
   buildMode?: "Work" | "Plan";
   setBuildMode?: (mode: "Work" | "Plan") => void;
+  // Live @Manager conversation & session wiring
+  managerSessionId: string | null;
+  managerSessions: BotSessionRecord[];
+  managerMessages: Message[];
+  managerIsSessionLoading: boolean;
+  managerIsStreaming: boolean;
+  managerContextPercent: number;
+  managerTasks?: TaskItem[];
+  managerComments?: Array<{ id: string; fileName: string; line: number; text: string }>;
+  onRemoveManagerComment?: (id: string) => void;
+  managerEditingFile?: string | null;
+  onRemoveManagerEditingFile?: () => void;
+  managerActiveFileVersions?: Record<string, number>;
+  setManagerActiveFileVersions?: React.Dispatch<React.SetStateAction<Record<string, number>>>;
+  setManagerActiveFile?: (file: { name: string; code: string } | null) => void;
+  onSelectManagerSession: (sessionId: string) => void;
+  onCreateNewManagerChat: () => void;
+  onSendManagerMessage: (text: string) => void;
+  onStopManagerGeneration: () => void;
+  onEditManagerUserMessage?: (messageId: string, newText: string) => Promise<void>;
+  onManagerAssistantFeedback?: (messageId: string, feedbackType: "thumbs_up" | "thumbs_down", comments?: string) => Promise<void>;
+  onManagerAssistantRetry?: (messageId: string) => void;
+  onProceedManagerPlan?: (title: string, comments: string[]) => void;
+  onToggleSessionStar: (sessionId: string, starred: boolean) => void;
+  onRenameSession: (sessionId: string, newName: string) => void;
+  onDeleteSession: (sessionId: string) => void;
+  sessionArtifacts?: Array<{ name: string; type: string; versions: Array<{ version: number; code: string }> }>;
+  onSetShowArtifactsPanel?: (show: boolean) => void;
+  onSetJumpToLine?: (line: number | null) => void;
 }
 
 function getInitials(name: string): string {
@@ -81,21 +115,46 @@ export default function VoxBotsWorkspace({
   onPreviewDocument,
   buildMode = "Work",
   setBuildMode,
+  managerSessionId,
+  managerSessions,
+  managerMessages,
+  managerIsSessionLoading,
+  managerIsStreaming,
+  managerContextPercent,
+  managerTasks = [],
+  managerComments = [],
+  onRemoveManagerComment,
+  managerEditingFile = null,
+  onRemoveManagerEditingFile,
+  managerActiveFileVersions = {},
+  setManagerActiveFileVersions,
+  setManagerActiveFile,
+  onSelectManagerSession,
+  onCreateNewManagerChat,
+  onSendManagerMessage,
+  onStopManagerGeneration,
+  onEditManagerUserMessage,
+  onManagerAssistantFeedback,
+  onManagerAssistantRetry,
+  onProceedManagerPlan,
+  onToggleSessionStar,
+  onRenameSession,
+  onDeleteSession,
+  sessionArtifacts = [],
+  onSetShowArtifactsPanel,
+  onSetJumpToLine,
 }: VoxBotsWorkspaceProps) {
   const { customBots } = useVoxBotsRegistry();
 
-  const [managerOverrides, setManagerOverrides] = useState<{
-    todos?: BotTodoItem[];
-    messages?: BotPreviewMessage[];
-  }>({});
+  const [managerTodosOverride, setManagerTodosOverride] = useState<BotTodoItem[] | null>(null);
 
   const managerBot = useMemo<VoxBot>(
     () => ({
       ...DEFAULT_MANAGER_BOT,
-      todos: managerOverrides.todos ?? DEFAULT_MANAGER_BOT.todos,
-      messages: managerOverrides.messages ?? DEFAULT_MANAGER_BOT.messages,
+      status: managerIsStreaming ? "busy" : "idle",
+      todos: managerTodosOverride ?? DEFAULT_MANAGER_BOT.todos,
     }),
-    [managerOverrides]
+    [managerIsStreaming, managerTodosOverride]
   );
 
   const allBots = useMemo(() => [managerBot, ...customBots], [managerBot, customBots]);
@@ -105,8 +164,10 @@ export default function VoxBotsWorkspace({
   const [filterTab, setFilterTab] = useState<"all" | "permanent" | "temporary">("all");
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showTodoDrawer, setShowTodoDrawer] = useState(false);
+  const [showSessionsDrawer, setShowSessionsDrawer] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Create form state
   const [newName, setNewName] = useState("");
@@ -134,6 +195,12 @@ export default function VoxBotsWorkspace({
     () => allBots.find((b) => b.id === selectedBotId) || null,
     [allBots, selectedBotId]
   );
+
+  const scrollToBottom = () => {
+    requestAnimationFrame(() => {
+      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    });
+  };
 
   const openCreateModal = () => {
     setNewName("");
@@ -165,7 +232,7 @@ export default function VoxBotsWorkspace({
     const created: VoxBot = {
       id: `bot-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       name: handle,
-      role: newRole.trim() || `Specialist Assistant · Reports to @Manager`,
+      role: newRole.trim() || "Specialist Assistant · Reports to @Manager",
       personality:
         newPersonality.trim() ||
         "Focused specialist agent collaborating under @Manager supervision.",
@@ -180,14 +247,7 @@ export default function VoxBotsWorkspace({
           done: false,
         },
       ],
-      messages: [
-        {
-          id: `msg-${Date.now()}-1`,
-          sender: "system",
-          text: `${handle} created (${newLifecycle}). Reports directly to @Manager and logs execution steps here.`,
-          timestamp: "Just now",
-        },
-      ],
+      messages: [],
     };
 
     const next = [...customBots, created];
@@ -195,6 +255,7 @@ export default function VoxBotsWorkspace({
     setShowCreateModal(false);
     setSelectedBotId(created.id);
     setShowTodoDrawer(false);
+    setShowSessionsDrawer(false);
   };
 
   const handleDeleteBot = (botId: string) => {
@@ -205,6 +266,7 @@ export default function VoxBotsWorkspace({
     if (selectedBotId === botId) {
       setSelectedBotId(null);
       setShowTodoDrawer(false);
+      setShowSessionsDrawer(false);
     }
     setConfirmDeleteId(null);
   };
@@ -214,7 +276,7 @@ export default function VoxBotsWorkspace({
       t.id === todoId ? { ...t, done: !t.done } : t
     );
     if (bot.isSystem) {
-      setManagerOverrides((prev) => ({ ...prev, todos: updatedTodos }));
+      setManagerTodosOverride(updatedTodos);
       return;
     }
     const next = customBots.map((b) =>
@@ -223,8 +285,8 @@ export default function VoxBotsWorkspace({
     writeCustomBots(next);
   };
 
-  const handleSendBotPrompt = (text: string) => {
-    if (!selectedBot) return;
+  const handleCustomBotPromptSubmit = (text: string) => {
+    if (!selectedBot || selectedBot.isSystem) return;
     const trimmed = text.trim();
     if (!trimmed) return;
 
@@ -240,29 +302,23 @@ export default function VoxBotsWorkspace({
       text: trimmed,
       timestamp: nowLabel,
     };
-
-    const infoReply: BotPreviewMessage = {
+    const previewReply: BotPreviewMessage = {
       id: `s-${Date.now() + 1}`,
       sender: "system",
-      text: `UI Preview: direct messaging to ${handle} will connect once the backend agent orchestrator is wired.`,
+      text: `${handle} specialist execution connects in the next orchestration phase. @Manager is live now for direct tasks and shared Home threads.`,
       timestamp: nowLabel,
     };
 
-    const nextMessages = [...selectedBot.messages, userMsg, infoReply];
-    if (selectedBot.isSystem) {
-      setManagerOverrides((prev) => ({ ...prev, messages: nextMessages }));
-    } else {
-      const next = customBots.map((b) =>
-        b.id === selectedBot.id ? { ...b, messages: nextMessages } : b
-      );
-      writeCustomBots(next);
-    }
-
-    requestAnimationFrame(() => {
-      messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    });
+    const next = customBots.map((b) =>
+      b.id === selectedBot.id
+        ? { ...b, messages: [...b.messages, userMsg, previewReply] }
+        : b
+    );
+    writeCustomBots(next);
+    scrollToBottom();
   };
 
+  const isManagerSelected = Boolean(selectedBot?.isSystem);
   const completedTodosCount = selectedBot
     ? selectedBot.todos.filter((t) => t.done).length
     : 0;
@@ -276,7 +332,7 @@ export default function VoxBotsWorkspace({
       <aside
         className={`${
           selectedBot ? "hidden md:flex" : "flex"
-        } flex-col w-full md:w-[330px] lg:w-[360px] h-full flex-shrink-0 rounded-2xl border border-zinc-800/80 bg-[#09090e] [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7] overflow-hidden select-none`}
+        } flex-col w-full md:w-[325px] lg:w-[355px] h-full flex-shrink-0 rounded-2xl border border-zinc-800/80 bg-[#09090e] [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7] overflow-hidden select-none`}
       >
         {/* Roster Header */}
         <div className="flex items-center justify-between gap-2 px-4 pt-4 pb-3">
@@ -383,6 +439,7 @@ export default function VoxBotsWorkspace({
                   onClick={() => {
                     setSelectedBotId(bot.id);
                     setShowTodoDrawer(false);
+                    setShowSessionsDrawer(false);
                     setConfirmDeleteId(null);
                   }}
                   onKeyDown={(e) => {
@@ -390,6 +447,7 @@ export default function VoxBotsWorkspace({
                       e.preventDefault();
                       setSelectedBotId(bot.id);
                       setShowTodoDrawer(false);
+                      setShowSessionsDrawer(false);
                       setConfirmDeleteId(null);
                     }
                   }}
@@ -419,7 +477,7 @@ export default function VoxBotsWorkspace({
                     )}
                   </div>
 
-                  {/* Handle + Subtitle + Lifecycle/Status */}
+                  {/* Handle + Subtitle + Status/Badge */}
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -523,23 +581,24 @@ export default function VoxBotsWorkspace({
               blink={true}
             />
             <p className="mt-6 text-[13.5px] font-sans text-zinc-400 [.light_&]:text-[#3D3D3A] text-center max-w-sm">
-              Select @Manager or add a specialist bot on the left to inspect its stream and todo list.
+              Select @Manager or add a specialist bot on the left to begin chatting.
             </p>
           </div>
         ) : (
           /* Active Bot Room */
-          <div className="flex-1 flex flex-col h-full min-w-0 gap-2">
-            {/* Floating Room Header Card matching Roster Geometry */}
-            <header className="h-16 px-4 md:px-5 flex items-center justify-between gap-3 rounded-2xl border border-zinc-800/80 bg-[#09090e] [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7] flex-shrink-0">
-              <div className="flex items-center gap-3 min-w-0">
+          <div className="flex-1 flex flex-col h-full min-w-0 gap-2 relative">
+            {/* Floating Room Header Card */}
+            <header className="h-15 sm:h-16 px-3 sm:px-5 flex items-center justify-between gap-2 rounded-2xl border border-zinc-800/80 bg-[#09090e] [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7] flex-shrink-0">
+              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
                 <button
                   type="button"
                   onClick={() => {
                     setSelectedBotId(null);
                     setShowTodoDrawer(false);
+                    setShowSessionsDrawer(false);
                   }}
                   aria-label="Back to VoxBots list"
-                  className="p-1.5 -ml-1 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/5 [.light_&]:text-[#3D3D3A] [.light_&]:hover:text-[#141413] [.light_&]:hover:bg-black/5 transition-colors cursor-pointer"
+                  className="p-1.5 -ml-1 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/5 [.light_&]:text-[#3D3D3A] [.light_&]:hover:text-[#141413] [.light_&]:hover:bg-black/5 transition-colors cursor-pointer flex-shrink-0"
                 >
                   <ArrowLeft className="w-4 h-4" />
                 </button>
@@ -556,23 +615,27 @@ export default function VoxBotsWorkspace({
 
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <h2 className="text-[15px] font-medium truncate text-zinc-100 [.light_&]:text-[#141413]">
+                    <h2 className="text-[14.5px] sm:text-[15px] font-medium truncate text-zinc-100 [.light_&]:text-[#141413]">
                       {formatBotHandle(selectedBot.name)}
                     </h2>
-                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded border border-zinc-800 text-zinc-400 [.light_&]:border-[#C3C2B7] [.light_&]:text-[#3D3D3A]">
+                    <span className="text-[10.5px] sm:text-[11px] font-mono px-1.5 py-0.5 rounded border border-zinc-800 text-zinc-400 [.light_&]:border-[#C3C2B7] [.light_&]:text-[#3D3D3A] flex-shrink-0">
                       {selectedBot.status === "busy" ? "Busy" : "Idle"}
                     </span>
                   </div>
-                  <p className="text-[12px] truncate text-zinc-400 [.light_&]:text-[#6C6A64]">
+                  <p className="text-[11.5px] sm:text-[12px] truncate text-zinc-400 [.light_&]:text-[#6C6A64]">
                     {selectedBot.role}
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 flex-shrink-0">
+              {/* Right Controls: Tasks + Sessions (+ Delete if custom) */}
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-shrink-0">
                 <button
                   type="button"
-                  onClick={() => setShowTodoDrawer((prev) => !prev)}
+                  onClick={() => {
+                    setShowTodoDrawer((prev) => !prev);
+                    setShowSessionsDrawer(false);
+                  }}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
                     showTodoDrawer
                       ? "border-zinc-600 bg-zinc-800 text-zinc-100 [.light_&]:border-[#141413] [.light_&]:bg-[#141413] [.light_&]:text-[#FAF9F5]"
@@ -580,9 +643,26 @@ export default function VoxBotsWorkspace({
                   }`}
                 >
                   <ListTodo className="w-3.5 h-3.5" />
-                  <span>
-                    Tasks ({completedTodosCount}/{selectedBot.todos.length})
+                  <span className="hidden xs:inline sm:inline">Tasks</span>
+                  <span className="font-mono text-[11px]">
+                    ({completedTodosCount}/{selectedBot.todos.length})
                   </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSessionsDrawer((prev) => !prev);
+                    setShowTodoDrawer(false);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
+                    showSessionsDrawer
+                      ? "border-zinc-600 bg-zinc-800 text-zinc-100 [.light_&]:border-[#141413] [.light_&]:bg-[#141413] [.light_&]:text-[#FAF9F5]"
+                      : "border-zinc-800 text-zinc-300 hover:bg-zinc-900 [.light_&]:border-[#C3C2B7] [.light_&]:text-[#3D3D3A] [.light_&]:hover:bg-[#EFE9DE]"
+                  }`}
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span>Sessions</span>
                 </button>
 
                 {!selectedBot.isSystem && (
@@ -598,93 +678,163 @@ export default function VoxBotsWorkspace({
               </div>
             </header>
 
-            {/* Body: Messages + Compact PromptInput + Optional Collapsible Todo Drawer */}
-            <div className="flex-1 flex min-h-0 gap-2.5">
-              {/* Room Stream & Composer Column */}
+            {/* Body: Messages Stream + Composer + Optional Right Drawers */}
+            <div className="flex-1 flex min-h-0 gap-2.5 relative">
+              {/* Stream + Composer Column */}
               <div className="flex-1 flex flex-col min-w-0 min-h-0">
-                <div className="flex-1 overflow-y-auto px-2 md:px-6 py-4 space-y-4 custom-chat-scrollbar">
-                  {/* Clean Spec Overview Card inside Room */}
-                  <div className="max-w-3xl mx-auto rounded-2xl border border-zinc-800/80 bg-[#0d0d13] p-4 [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7]">
-                    <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-zinc-800/70 [.light_&]:border-[#E2DFD7]">
-                      <div className="flex items-center gap-2 text-[12px] font-mono text-zinc-400 [.light_&]:text-[#3D3D3A]">
-                        <ShieldCheck className="w-3.5 h-3.5" />
-                        <span>
-                          {selectedBot.isSystem
-                            ? "Permanent Orchestrator"
-                            : `${selectedBot.lifecycle === "permanent" ? "Permanent Bot" : "Temporary Bot"}`}
-                        </span>
+                <div
+                  ref={scrollContainerRef}
+                  className="flex-1 overflow-y-auto px-2 md:px-6 py-4 custom-chat-scrollbar flex flex-col"
+                >
+                  {isManagerSelected ? (
+                    managerIsSessionLoading ? (
+                      <div className="max-w-3xl w-full mx-auto flex flex-col gap-6 pt-4 animate-pulse select-none">
+                        <div className="flex gap-3 items-start w-full">
+                          <div className="w-7 h-7 rounded-full bg-zinc-800/50 [.light_&]:bg-[#C3C2B7]/60 flex-shrink-0" />
+                          <div className="flex flex-col gap-2.5 flex-1">
+                            <div className="h-3.5 rounded bg-zinc-800/50 [.light_&]:bg-[#C3C2B7]/60 w-1/4" />
+                            <div className="h-3.5 rounded bg-zinc-800/50 [.light_&]:bg-[#C3C2B7]/60 w-3/4" />
+                          </div>
+                        </div>
                       </div>
-                      <span className="text-[11.5px] font-mono text-zinc-500 [.light_&]:text-[#6C6A64]">
-                        Model: {selectedBot.modelLabel}
-                      </span>
+                    ) : managerMessages.length === 0 ? (
+                      <div className="flex-1 flex items-center justify-center px-4 select-none">
+                        <p className="text-[14px] font-sans text-zinc-400 [.light_&]:text-[#6C6A64] text-center">
+                          Begin chatting with{" "}
+                          <span className="font-serif text-[#3A91EE]">@Manager</span>
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="max-w-3xl w-full mx-auto flex flex-col gap-7 pb-6">
+                        {managerMessages.map((msg) => (
+                          <div key={msg.id} className="w-full">
+                            {msg.role === "user" ? (
+                              <div className="flex flex-col items-end w-full">
+                                <UserBubble
+                                  messageId={msg.id}
+                                  content={msg.content}
+                                  onImageClick={onPreviewImage || (() => {})}
+                                  onDocumentClick={onPreviewDocument}
+                                  onEditSave={onEditManagerUserMessage}
+                                />
+                              </div>
+                            ) : (
+                              <AssistantResponseBubble
+                                sessionId={managerSessionId}
+                                msg={msg}
+                                setActiveFile={setManagerActiveFile || (() => {})}
+                                onScrollToBottom={scrollToBottom}
+                                messages={managerMessages}
+                                activeFileVersions={managerActiveFileVersions}
+                                setActiveFileVersions={setManagerActiveFileVersions || (() => {})}
+                                onFeedback={onManagerAssistantFeedback}
+                                onRetry={onManagerAssistantRetry}
+                                onSendPrompt={onSendManagerMessage}
+                                onProceedPlan={onProceedManagerPlan}
+                                showVoxKageBadge={true}
+                              />
+                            )}
+                          </div>
+                        ))}
+                        <div ref={messagesEndRef} />
+                      </div>
+                    )
+                  ) : selectedBot.messages.length === 0 ? (
+                    <div className="flex-1 flex items-center justify-center px-4 select-none">
+                      <p className="text-[14px] font-sans text-zinc-400 [.light_&]:text-[#6C6A64] text-center">
+                        Begin chatting with{" "}
+                        <span className="font-serif text-[#3A91EE]">
+                          {formatBotHandle(selectedBot.name)}
+                        </span>
+                      </p>
                     </div>
-                    <p className="mt-2.5 text-[13px] leading-relaxed text-zinc-300 [.light_&]:text-[#3D3D3A]">
-                      <HighlightedMentionText text={selectedBot.personality} />
-                    </p>
-                  </div>
-
-                  {/* Conversation / Activity Bubbles */}
-                  <div className="max-w-3xl mx-auto space-y-3 pt-1">
-                    {selectedBot.messages.map((msg) => {
-                      if (msg.sender === "system") {
+                  ) : (
+                    <div className="max-w-3xl w-full mx-auto space-y-3 pb-4">
+                      {selectedBot.messages.map((msg) => {
+                        if (msg.sender === "system") {
+                          return (
+                            <div key={msg.id} className="flex justify-center">
+                              <div className="px-3.5 py-2 rounded-xl border border-zinc-800/70 bg-[#0d0d13] text-[12.5px] text-zinc-400 text-center max-w-lg [.light_&]:bg-[#EFE9DE] [.light_&]:border-[#C3C2B7] [.light_&]:text-[#3D3D3A]">
+                                <HighlightedMentionText text={msg.text} />
+                              </div>
+                            </div>
+                          );
+                        }
+                        const isUser = msg.sender === "user";
                         return (
-                          <div key={msg.id} className="flex justify-center">
-                            <div className="px-3.5 py-2 rounded-xl border border-zinc-800/70 bg-[#0d0d13] text-[12.5px] text-zinc-400 text-center max-w-lg [.light_&]:bg-[#EFE9DE] [.light_&]:border-[#C3C2B7] [.light_&]:text-[#3D3D3A]">
-                              <HighlightedMentionText text={msg.text} />
+                          <div
+                            key={msg.id}
+                            className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+                          >
+                            <div
+                              className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-[14px] leading-relaxed border ${
+                                isUser
+                                  ? "bg-[#202024] border-zinc-800/50 text-zinc-100"
+                                  : "bg-[#121218] border-zinc-800 text-zinc-200 [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7] [.light_&]:text-[#141413]"
+                              }`}
+                            >
+                              <p className="whitespace-pre-wrap">
+                                <HighlightedMentionText text={msg.text} />
+                              </p>
+                              <div className="mt-1 text-[10.5px] font-mono opacity-60 text-right">
+                                {msg.timestamp}
+                              </div>
                             </div>
                           </div>
                         );
-                      }
-
-                      const isUser = msg.sender === "user";
-                      return (
-                        <div
-                          key={msg.id}
-                          className={`flex ${isUser ? "justify-end" : "justify-start"}`}
-                        >
-                          <div
-                            className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-[14px] leading-relaxed border ${
-                              isUser
-                                ? "bg-zinc-800 border-zinc-700 text-zinc-100 [.light_&]:bg-[#141413] [.light_&]:border-[#141413] [.light_&]:text-[#FAF9F5]"
-                                : "bg-[#121218] border-zinc-800 text-zinc-200 [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7] [.light_&]:text-[#141413]"
-                            }`}
-                          >
-                            <p className="whitespace-pre-wrap">
-                              <HighlightedMentionText text={msg.text} />
-                            </p>
-                            <div className="mt-1 text-[10.5px] font-mono opacity-60 text-right">
-                              {msg.timestamp}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                    <div ref={messagesEndRef} />
-                  </div>
+                      })}
+                      <div ref={messagesEndRef} />
+                    </div>
+                  )}
                 </div>
 
-                {/* Reused Full-Featured Compact VoxKage PromptInput */}
-                <div className="px-1 md:px-6 pb-0.5 pt-1 flex-shrink-0 w-full max-w-3xl mx-auto">
+                {/* Compact Reused PromptInput with Mobile Bottom Clearance */}
+                <div className="px-0.5 md:px-6 pb-[max(1rem,env(safe-area-inset-bottom))] md:pb-1 pt-1.5 flex-shrink-0 w-full max-w-3xl mx-auto">
                   <PromptInput
                     key={selectedBot.id}
                     isSession={true}
                     compact={true}
                     placeholder={`Ask ${formatBotHandle(selectedBot.name)}, type / for commands, @ for agents`}
-                    onSubmit={handleSendBotPrompt}
+                    onSubmit={
+                      isManagerSelected
+                        ? onSendManagerMessage
+                        : handleCustomBotPromptSubmit
+                    }
+                    isStreaming={isManagerSelected ? managerIsStreaming : false}
+                    onStop={isManagerSelected ? onStopManagerGeneration : undefined}
                     selectedModel={selectedModel}
                     setSelectedModel={setSelectedModel}
                     selectedVariant={selectedVariant}
                     setSelectedVariant={setSelectedVariant}
                     modelsList={modelsList}
                     onOpenMoreModels={onOpenMoreModels}
+                    contextPercent={isManagerSelected ? managerContextPercent : 0}
+                    comments={isManagerSelected ? managerComments : []}
+                    onRemoveComment={isManagerSelected ? onRemoveManagerComment : undefined}
+                    onClickComment={(fileName, line) => {
+                      const matchingFile = sessionArtifacts.find((f) => f.name === fileName);
+                      if (matchingFile && setManagerActiveFile) {
+                        setManagerActiveFile({
+                          name: fileName,
+                          code: matchingFile.versions[matchingFile.versions.length - 1].code,
+                        });
+                        onSetJumpToLine?.(line);
+                        onSetShowArtifactsPanel?.(false);
+                      }
+                    }}
                     attachments={attachments}
                     uploadingStates={uploadingStates}
                     onUpload={onUpload}
                     onRemoveAttachment={onRemoveAttachment}
                     onPreviewImage={onPreviewImage}
                     onPreviewDocument={onPreviewDocument}
+                    editingFile={isManagerSelected ? managerEditingFile : null}
+                    onRemoveEditingFile={
+                      isManagerSelected ? onRemoveManagerEditingFile : undefined
+                    }
                     buildMode={buildMode}
                     setBuildMode={setBuildMode}
+                    tasks={isManagerSelected ? managerTasks : []}
                     availableBots={allBots}
                   />
                 </div>
@@ -692,49 +842,73 @@ export default function VoxBotsWorkspace({
 
               {/* Per-Bot Todo List Side Drawer */}
               {showTodoDrawer && (
-                <div className="fixed inset-0 z-30 md:static md:inset-auto md:z-auto w-full md:w-[300px] lg:w-[320px] md:rounded-2xl border border-zinc-800/80 bg-[#09090e] [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7] flex flex-col overflow-hidden">
-                  <div className="h-14 px-4 flex items-center justify-between border-b border-zinc-800/70 [.light_&]:border-[#E2DFD7]">
-                    <div className="flex items-center gap-2 text-[13.5px] font-medium text-zinc-100 [.light_&]:text-[#141413]">
-                      <ListTodo className="w-4 h-4 text-zinc-400 [.light_&]:text-[#3D3D3A]" />
-                      <span>{formatBotHandle(selectedBot.name)} Todo List</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setShowTodoDrawer(false)}
-                      aria-label="Close tasks panel"
-                      className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 [.light_&]:text-[#6C6A64] [.light_&]:hover:text-[#141413] cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-
-                  <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
-                    {selectedBot.todos.map((todo) => (
+                <>
+                  <div
+                    onClick={() => setShowTodoDrawer(false)}
+                    className="fixed inset-0 bg-black/50 backdrop-blur-[1px] z-40 md:hidden animate-fadeIn"
+                  />
+                  <div className="fixed inset-y-0 right-0 z-50 w-[285px] max-w-[82vw] md:static md:inset-auto md:z-auto md:w-[295px] lg:w-[315px] h-full md:rounded-2xl border-l md:border border-zinc-800/80 bg-[#09090e] [.light_&]:bg-[#FAF9F5] [.light_&]:border-[#C3C2B7] flex flex-col overflow-hidden flex-shrink-0">
+                    <div className="h-14 px-4 flex items-center justify-between border-b border-zinc-800/70 [.light_&]:border-[#E2DFD7]">
+                      <div className="flex items-center gap-2 text-[13.5px] font-medium text-zinc-100 [.light_&]:text-[#141413]">
+                        <ListTodo className="w-4 h-4 text-zinc-400 [.light_&]:text-[#3D3D3A]" />
+                        <span>{formatBotHandle(selectedBot.name)} Todo List</span>
+                      </div>
                       <button
-                        key={todo.id}
                         type="button"
-                        onClick={() => handleToggleTodo(selectedBot, todo.id)}
-                        className="w-full flex items-start gap-2.5 p-2.5 rounded-xl border border-zinc-800/80 bg-[#121218] hover:border-zinc-700 [.light_&]:bg-[#EFE9DE] [.light_&]:border-[#C3C2B7] [.light_&]:hover:border-[#3D3D3A]/60 text-left transition-colors cursor-pointer"
+                        onClick={() => setShowTodoDrawer(false)}
+                        aria-label="Close tasks panel"
+                        className="p-1 rounded-md text-zinc-400 hover:text-zinc-100 [.light_&]:text-[#6C6A64] [.light_&]:hover:text-[#141413] cursor-pointer"
                       >
-                        {todo.done ? (
-                          <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0 text-zinc-200 [.light_&]:text-[#141413]" />
-                        ) : (
-                          <Circle className="w-4 h-4 mt-0.5 flex-shrink-0 text-zinc-500 [.light_&]:text-[#6C6A64]" />
-                        )}
-                        <span
-                          className={`text-[12.5px] leading-snug ${
-                            todo.done
-                              ? "line-through text-zinc-500 [.light_&]:text-[#6C6A64]"
-                              : "text-zinc-200 [.light_&]:text-[#141413]"
-                          }`}
-                        >
-                          {todo.label}
-                        </span>
+                        <X className="w-4 h-4" />
                       </button>
-                    ))}
+                    </div>
+
+                    <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+                      {selectedBot.todos.map((todo) => (
+                        <button
+                          key={todo.id}
+                          type="button"
+                          onClick={() => handleToggleTodo(selectedBot, todo.id)}
+                          className="w-full flex items-start gap-2.5 p-2.5 rounded-xl border border-zinc-800/80 bg-[#121218] hover:border-zinc-700 [.light_&]:bg-[#EFE9DE] [.light_&]:border-[#C3C2B7] [.light_&]:hover:border-[#3D3D3A]/60 text-left transition-colors cursor-pointer"
+                        >
+                          {todo.done ? (
+                            <CheckCircle2 className="w-4 h-4 mt-0.5 flex-shrink-0 text-zinc-200 [.light_&]:text-[#141413]" />
+                          ) : (
+                            <Circle className="w-4 h-4 mt-0.5 flex-shrink-0 text-zinc-500 [.light_&]:text-[#6C6A64]" />
+                          )}
+                          <span
+                            className={`text-[12.5px] leading-snug ${
+                              todo.done
+                                ? "line-through text-zinc-500 [.light_&]:text-[#6C6A64]"
+                                : "text-zinc-200 [.light_&]:text-[#141413]"
+                            }`}
+                          >
+                            {todo.label}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </div>
+                </>
               )}
+
+              {/* Responsive Right-Side Sessions Drawer */}
+              <BotSessionsDrawer
+                isOpen={showSessionsDrawer}
+                onClose={() => setShowSessionsDrawer(false)}
+                botHandle={formatBotHandle(selectedBot.name)}
+                sessions={isManagerSelected ? managerSessions : []}
+                activeSessionId={isManagerSelected ? managerSessionId : null}
+                onSelectSession={(sid) => {
+                  if (isManagerSelected) onSelectManagerSession(sid);
+                }}
+                onCreateNewChat={() => {
+                  if (isManagerSelected) onCreateNewManagerChat();
+                }}
+                onToggleStar={onToggleSessionStar}
+                onRenameSession={onRenameSession}
+                onDeleteSession={onDeleteSession}
+              />
             </div>
           </div>
         )}

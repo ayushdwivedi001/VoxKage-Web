@@ -241,6 +241,7 @@ export default function useChatSessions({
             id: m.id,
             role: m.role,
             content: m.content,
+            senderAgent: m.sender_agent || undefined,
             status: "completed" as const,
             thinkingSteps: [],
           }));
@@ -303,6 +304,7 @@ export default function useChatSessions({
         id: m.id,
         role: m.role,
         content: m.content,
+        senderAgent: m.sender_agent || undefined,
         status: "completed" as const,
         thinkingSteps: [],
       }));

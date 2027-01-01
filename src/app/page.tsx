@@ -43,6 +43,7 @@ import {
   createSessionShareLink,
   fetchSharedSession,
   cloneSharedSession,
+  fetchSessionMessages,
   UserMemoryItem,
 } from "@/lib/api";
 
@@ -139,6 +140,19 @@ export default function Home() {
   };
 
   const [draftSessionId, setDraftSessionId] = useState<string | null>(null);
+
+  // @Manager VoxBots live room state
+  const [botSessionId, setBotSessionId] = useState<string | null>(null);
+  const [botDraftSessionId, setBotDraftSessionId] = useState<string | null>(null);
+  const [botMessages, setBotMessages] = useState<Message[]>([]);
+  const [, setBotChatTitle] = useState("@Manager");
+  const [, setBotIsChatActive] = useState(false);
+  const [botIsSessionLoading, setBotIsSessionLoading] = useState(false);
+  const [botWorkspaceFiles, setBotWorkspaceFiles] = useState<Record<string, WorkspaceFileEntry>>({});
+  const [botComments, setBotComments] = useState<Array<{ id: string; fileName: string; line: number; text: string }>>([]);
+  const [botEditingFile, setBotEditingFile] = useState<string | null>(null);
+  const [botActiveFileVersions, setBotActiveFileVersions] = useState<{ [name: string]: number }>({});
+  const botAbortControllerRef = useRef<AbortController | null>(null);
 
   // Panel resizing custom hook
   const { rightPanelWidth, handlePointerDown } = usePanelResizer(480);
@@ -263,6 +277,11 @@ export default function Home() {
       if (typeof window !== "undefined") {
         localStorage.removeItem("voxkage_selected_model");
       }
+      setBotSessionId(null);
+      setBotDraftSessionId(null);
+      setBotMessages([]);
+      setBotWorkspaceFiles({});
+      setBotIsChatActive(false);
     },
   });
 
@@ -285,6 +304,12 @@ export default function Home() {
     currentSessionId: chatSessions.currentSessionId,
     draftSessionId,
     setDraftSessionId,
+  });
+
+  const botAttachmentsManager = useAttachments({
+    currentSessionId: botSessionId,
+    draftSessionId: botDraftSessionId,
+    setDraftSessionId: setBotDraftSessionId,
   });
 
   const agentCompletion = useAgentCompletion({
@@ -317,6 +342,121 @@ export default function Home() {
     setJumpToLine,
     loginEmail: auth.loginEmail,
   });
+
+  const botSessionArtifacts = mergeWorkspaceFiles(computeSessionFiles(botMessages), botWorkspaceFiles);
+
+  const botAgentCompletion = useAgentCompletion({
+    currentSessionId: botSessionId,
+    setCurrentSessionId: setBotSessionId,
+    draftSessionId: botDraftSessionId,
+    setDraftSessionId: setBotDraftSessionId,
+    messages: botMessages,
+    setMessages: setBotMessages,
+    attachments: botAttachmentsManager.attachments,
+    setAttachments: botAttachmentsManager.setAttachments,
+    comments: botComments,
+    setComments: setBotComments,
+    editingFile: botEditingFile,
+    setEditingFile: setBotEditingFile,
+    setIsChatActive: setBotIsChatActive,
+    setChatTitle: setBotChatTitle,
+    setSessionsList: chatSessions.setSessionsList,
+    selectedModel,
+    selectedVariant,
+    activeFileVersions: botActiveFileVersions,
+    setActiveFileVersions: setBotActiveFileVersions,
+    setActiveFile,
+    hasVisitedRef,
+    abortControllerRef: botAbortControllerRef,
+    sessionArtifacts: botSessionArtifacts,
+    workspaceFiles: botWorkspaceFiles,
+    setWorkspaceFiles: setBotWorkspaceFiles,
+    setShowArtifactsPanel,
+    setJumpToLine,
+    loginEmail: auth.loginEmail,
+    targetAgent: "@Manager",
+    createSessionBotId: "@Manager",
+  });
+
+  const botContextPercent = (() => {
+    let totalChars = 30000;
+    for (const m of botMessages) {
+      totalChars += (m.content || "").length + (m.role || "").length;
+    }
+    const tokens = Math.ceil(totalChars / 4.2);
+    return Math.min(100, Math.max(0, Math.round((tokens / 1_000_000) * 100)));
+  })();
+
+  const handleSelectBotSession = async (sessionId: string) => {
+    const activeDraft = botDraftSessionId;
+    if (activeDraft) {
+      try {
+        deleteSession(activeDraft);
+      } catch {}
+      setBotDraftSessionId(null);
+      botAttachmentsManager.setAttachments([]);
+    }
+    setBotSessionId(sessionId);
+    setBotIsChatActive(true);
+    setBotIsSessionLoading(true);
+    try {
+      const { messages: history, workspaceFiles: loadedWs } = await fetchSessionMessages(sessionId);
+      const mapped: Message[] = history.map((m: any) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        senderAgent: m.sender_agent || undefined,
+        status: "completed" as const,
+        thinkingSteps: [],
+      }));
+      setBotMessages(mapped);
+      setBotWorkspaceFiles(loadedWs || {});
+    } catch (e) {
+      console.error("Failed to load bot session messages:", e);
+    } finally {
+      setBotIsSessionLoading(false);
+    }
+  };
+
+  const handleCreateNewBotChat = () => {
+    if (botAbortControllerRef.current) {
+      botAbortControllerRef.current.abort();
+      botAbortControllerRef.current = null;
+    }
+    const activeDraft = botDraftSessionId;
+    if (activeDraft) {
+      try {
+        deleteSession(activeDraft);
+      } catch {}
+      setBotDraftSessionId(null);
+      botAttachmentsManager.setAttachments([]);
+    }
+    setBotSessionId(null);
+    setBotMessages([]);
+    setBotWorkspaceFiles({});
+    setBotChatTitle("@Manager");
+    setBotIsChatActive(false);
+    setBotComments([]);
+    setBotEditingFile(null);
+    setBotActiveFileVersions({});
+    setActiveFile(null);
+    setShowArtifactsPanel(false);
+  };
+
+  const handleRenameBotSession = async (sessionId: string, newName: string) => {
+    await chatSessions.executeRenameSession(sessionId, newName);
+  };
+
+  const handleDeleteBotSession = async (sessionId: string) => {
+    await chatSessions.handleDeleteSession(sessionId);
+    if (botSessionId === sessionId) {
+      handleCreateNewBotChat();
+    }
+  };
+
+  const managerVisibleSessions = chatSessions.sessionsList.filter(
+    (s) => !s.is_scheduled && (s.bot_id === "@Manager" || s.has_manager)
+  );
 
   // Load settings on mount & instant models cache hydration
   useEffect(() => {
@@ -740,10 +880,11 @@ export default function Home() {
       }));
   // Word files take priority over stub .docx entries from computeSessionFiles
   const wordFileNames = new Set(wordFiles.map((f) => f.name));
-  const sessionArtifacts = [
+  const homeSessionArtifacts = [
     ...codeSessionFiles.filter((f) => !wordFileNames.has(f.name)),
     ...wordFiles,
   ];
+  const sessionArtifacts = activeView === "bots" ? botSessionArtifacts : homeSessionArtifacts;
 
   let displayedActiveFile = activeFile;
   if (activeFile) {
@@ -764,7 +905,7 @@ export default function Home() {
 
   return (
     <>
-      <div id="voxkage-app-shell" className="relative flex min-h-screen w-full overflow-hidden bg-[#05050a] [.light_&]:bg-[#DBDAD4]">
+      <div id="voxkage-app-shell" className="relative flex min-h-dvh h-dvh w-full overflow-hidden bg-[#05050a] [.light_&]:bg-[#DBDAD4]">
       <svg style={{ position: "absolute", width: 0, height: 0, overflow: "hidden" }} aria-hidden="true">
         <defs>
           <clipPath id="vc-body-clip">
@@ -829,8 +970,16 @@ export default function Home() {
           userName={userName}
           userAvatarUrl={userAvatarUrl}
           activeView={activeView}
-          onOpenMemory={() => setActiveView("memory")}
-          onOpenBots={() => setActiveView("bots")}
+          onOpenMemory={() => {
+            setActiveFile(null);
+            setShowArtifactsPanel(false);
+            setActiveView("memory");
+          }}
+          onOpenBots={() => {
+            setActiveFile(null);
+            setShowArtifactsPanel(false);
+            setActiveView("bots");
+          }}
         />
       )}
 
@@ -841,7 +990,7 @@ export default function Home() {
       />
 
       {activeView === "memory" && !isSharedReadOnly ? (
-        <main className="relative flex flex-col flex-grow w-full h-screen max-w-full overflow-hidden bg-transparent z-10">
+        <main className="relative flex flex-col flex-grow w-full h-dvh max-w-full overflow-hidden bg-transparent z-10">
           <MemoryWorkspace
             memories={userMemories}
             setMemories={setUserMemories}
@@ -849,27 +998,87 @@ export default function Home() {
           />
         </main>
       ) : activeView === "bots" && !isSharedReadOnly ? (
-        <main className="relative flex flex-col flex-grow w-full h-screen max-w-full overflow-hidden bg-transparent z-10">
-          <VoxBotsWorkspace
-            onToggleSidebar={() => setSidebarExpanded((prev) => !prev)}
-            selectedModel={selectedModel}
-            setSelectedModel={setSelectedModel}
-            selectedVariant={selectedVariant}
-            setSelectedVariant={setSelectedVariant}
-            modelsList={modelsList}
-            onOpenMoreModels={() => setMoreModelsModalOpen(true)}
-            attachments={attachmentsManager.attachments}
-            uploadingStates={attachmentsManager.uploadingStates}
-            onUpload={attachmentsManager.handleUploadAttachment}
-            onRemoveAttachment={attachmentsManager.handleRemoveAttachment}
-            onPreviewImage={handlePreviewImage}
-            onPreviewDocument={setZoomDocument}
-            buildMode={agentCompletion.buildMode}
-            setBuildMode={agentCompletion.setBuildMode}
+        <main className="relative flex flex-row flex-grow w-full h-dvh max-w-full overflow-hidden bg-transparent z-10">
+          <div className="flex-1 min-w-0 h-full overflow-hidden">
+            <VoxBotsWorkspace
+              onToggleSidebar={() => setSidebarExpanded((prev) => !prev)}
+              selectedModel={selectedModel}
+              setSelectedModel={setSelectedModel}
+              selectedVariant={selectedVariant}
+              setSelectedVariant={setSelectedVariant}
+              modelsList={modelsList}
+              onOpenMoreModels={() => setMoreModelsModalOpen(true)}
+              attachments={botAttachmentsManager.attachments}
+              uploadingStates={botAttachmentsManager.uploadingStates}
+              onUpload={botAttachmentsManager.handleUploadAttachment}
+              onRemoveAttachment={botAttachmentsManager.handleRemoveAttachment}
+              onPreviewImage={handlePreviewImage}
+              onPreviewDocument={setZoomDocument}
+              buildMode={botAgentCompletion.buildMode}
+              setBuildMode={botAgentCompletion.setBuildMode}
+              managerSessionId={botSessionId}
+              managerSessions={managerVisibleSessions}
+              managerMessages={botMessages}
+              managerIsSessionLoading={botIsSessionLoading}
+              managerIsStreaming={botAgentCompletion.isStreaming}
+              managerContextPercent={botContextPercent}
+              managerTasks={botAgentCompletion.activeTasks}
+              managerComments={botComments}
+              onRemoveManagerComment={(id) =>
+                setBotComments((prev) => prev.filter((c) => c.id !== id))
+              }
+              managerEditingFile={botEditingFile}
+              onRemoveManagerEditingFile={() => setBotEditingFile(null)}
+              managerActiveFileVersions={botActiveFileVersions}
+              setManagerActiveFileVersions={setBotActiveFileVersions}
+              setManagerActiveFile={setActiveFile}
+              onSelectManagerSession={handleSelectBotSession}
+              onCreateNewManagerChat={handleCreateNewBotChat}
+              onSendManagerMessage={botAgentCompletion.handleSendMessage}
+              onStopManagerGeneration={botAgentCompletion.handleStopGeneration}
+              onEditManagerUserMessage={botAgentCompletion.handleUserMessageEdit}
+              onManagerAssistantFeedback={botAgentCompletion.handleAssistantFeedback}
+              onManagerAssistantRetry={botAgentCompletion.handleAssistantRetry}
+              onProceedManagerPlan={botAgentCompletion.handleProceedPlan}
+              onToggleSessionStar={chatSessions.handleToggleStar}
+              onRenameSession={handleRenameBotSession}
+              onDeleteSession={handleDeleteBotSession}
+              sessionArtifacts={botSessionArtifacts}
+              onSetShowArtifactsPanel={setShowArtifactsPanel}
+              onSetJumpToLine={setJumpToLine}
+            />
+          </div>
+
+          {(activeFile || showArtifactsPanel) && !isExpanded && (
+            <div
+              onPointerDown={handlePointerDown}
+              className="w-1 cursor-col-resize h-full bg-zinc-800/80 hover:bg-blue-600/80 transition-colors z-30 select-none flex items-center justify-center relative group"
+            >
+              <div className="absolute w-[2px] h-8 rounded-full bg-zinc-700 group-hover:bg-blue-500 transition-colors" />
+            </div>
+          )}
+
+          <RightPanel
+            displayedActiveFile={displayedActiveFile}
+            showArtifactsPanel={showArtifactsPanel}
+            isExpanded={isExpanded}
+            rightPanelWidth={rightPanelWidth}
+            setActiveFile={setActiveFile}
+            setShowArtifactsPanel={setShowArtifactsPanel}
+            setIsExpanded={setIsExpanded}
+            comments={botComments}
+            setComments={setBotComments}
+            jumpToLine={jumpToLine}
+            setJumpToLine={setJumpToLine}
+            sessionArtifacts={botSessionArtifacts}
+            activeFileVersions={botActiveFileVersions}
+            setActiveFileVersions={setBotActiveFileVersions}
+            setEditingFile={setBotEditingFile}
+            readOnly={false}
           />
         </main>
       ) : (
-        <main className="relative flex flex-col flex-grow items-center justify-between w-full h-full max-w-full overflow-hidden bg-transparent transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] z-10">
+        <main className="relative flex flex-col flex-grow items-center justify-between w-full h-dvh max-w-full overflow-hidden bg-transparent transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] z-10">
         <ChatHeader
           isChatActive={isSharedReadOnly ? !sharedLoadError : isChatActive}
           isExpanded={isExpanded}

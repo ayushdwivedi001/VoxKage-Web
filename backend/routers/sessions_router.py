@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import uuid
 import shutil
@@ -10,7 +11,7 @@ from jose import jwt, JWTError
 
 from auth import get_current_user, SECRET_KEY, ALGORITHM
 from database import (
-    list_sessions, create_session, get_session, get_session_messages,
+    list_sessions, create_session, mark_session_has_manager, get_session, get_session_messages,
     delete_session, update_session_name, toggle_session_star, log_message,
     edit_message_and_truncate, log_message_feedback_db,
     clone_session_for_user, get_user_settings_profile, save_user_settings_profile,
@@ -31,8 +32,12 @@ def get_sessions(user: str = Depends(get_current_user)):
 
 
 @router.post("/sessions")
-def post_session(name: str = "New Chat", user: str = Depends(get_current_user)):
-    return create_session(user, name)
+def post_session(
+    name: str = "New Chat",
+    bot_id: Optional[str] = None,
+    user: str = Depends(get_current_user)
+):
+    return create_session(user, name, bot_id=bot_id)
 
 
 def _verify_share_token(session_id: str, share_token: str) -> dict:
@@ -251,11 +256,16 @@ async def prepare_agent_payload(
     req: PreparePayloadRequest,
     user: str = Depends(get_current_user)
 ):
-    from prompt_utils import sanitize_history_roles, get_system_prompt
+    from prompt_utils import sanitize_history_roles, get_system_prompt, get_manager_system_prompt
     from kilo_client import get_kilo_model_dynamic
     from memory_engine import recall_user
 
     query = req.message.strip()
+    raw_target = (req.target_agent or "").strip().lstrip("@").lower()
+    if raw_target == "manager" or re.search(r"(?:^|[\s\u00A0])@Manager\b", query, re.IGNORECASE):
+        responding_agent = "@Manager"
+    else:
+        responding_agent = None
     enriched_query_parts = []
 
     for att in req.attachments:
@@ -319,10 +329,12 @@ async def prepare_agent_payload(
     )
 
     asyncio.create_task(asyncio.to_thread(log_message, session_id, "user", db_content))
+    if responding_agent == "@Manager":
+        asyncio.create_task(asyncio.to_thread(mark_session_has_manager, session_id, user))
 
     current_time_str = req.client_time or datetime.now().strftime("%A, %B %d, %Y, %I:%M:%S %p")
 
-    system_prompt = get_system_prompt()
+    system_prompt = get_manager_system_prompt() if responding_agent == "@Manager" else get_system_prompt()
 
     mcp_info = ""
     mcp_tools = []
@@ -430,9 +442,13 @@ async def prepare_agent_payload(
     messages = [{"role": "system", "content": system_prompt}]
     formatted_history = []
     for msg in messages_history:
-        formatted_history.append({"role": msg["role"], "content": msg["content"]})
+        formatted_history.append({
+            "role": msg["role"],
+            "content": msg["content"],
+            "sender_agent": msg.get("sender_agent")
+        })
 
-    for msg in sanitize_history_roles(formatted_history):
+    for msg in sanitize_history_roles(formatted_history, responding_agent=responding_agent):
         messages.append({"role": msg["role"], "content": msg["content"]})
 
     messages.append({"role": "user", "content": model_query})
@@ -445,7 +461,8 @@ async def prepare_agent_payload(
         "model": model_id,
         "messages": messages,
         "tools": None if req.skip_tools else (TOOLS_SCHEMA + mcp_tools),
-        "variant_overrides": get_variant_overrides(req.variant)
+        "variant_overrides": get_variant_overrides(req.variant),
+        "responding_agent": responding_agent
     }
 
 
@@ -576,7 +593,9 @@ async def log_agent_response(
         except Exception as e:
             print(f"[-] Workspace snapshot sync warning: {e}")
 
-    asyncio.create_task(asyncio.to_thread(log_message, session_id, "assistant", final_content))
+    asyncio.create_task(
+        asyncio.to_thread(log_message, session_id, "assistant", final_content, req.sender_agent)
+    )
     return {"status": "success"}
 
 

@@ -72,14 +72,7 @@ export const DEFAULT_MANAGER_BOT: VoxBot = {
       done: false,
     },
   ],
-  messages: [
-    {
-      id: "mgr-msg-1",
-      sender: "system",
-      text: "@Manager is permanently anchored here. Mention @Manager in your main chat or collaborate with specialist bots in the roster.",
-      timestamp: "Ready",
-    },
-  ],
+  messages: [],
 };
 
 function subscribeBotsStorage(callback: () => void) {

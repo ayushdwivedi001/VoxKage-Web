@@ -142,6 +142,8 @@ interface UseAgentCompletionProps {
   setShowArtifactsPanel: (show: boolean) => void;
   setJumpToLine: (line: number | null) => void;
   loginEmail: string;
+  targetAgent?: string | null;
+  createSessionBotId?: string | null;
 }
 
 export default function useAgentCompletion({
@@ -173,6 +175,8 @@ export default function useAgentCompletion({
   setShowArtifactsPanel,
   setJumpToLine,
   loginEmail,
+  targetAgent = null,
+  createSessionBotId = null,
 }: UseAgentCompletionProps) {
   const [isStreaming, setIsStreaming] = React.useState(false);
   const [buildMode, _setBuildModeState] = React.useState<"Work" | "Plan">(getStoredBuildMode);
@@ -522,7 +526,7 @@ export default function useAgentCompletion({
 
       if (!sessionId) {
         try {
-          const newSess = await createSession("/compact");
+          const newSess = await createSession("/compact", createSessionBotId);
           setCurrentSessionId(newSess.id);
           setChatTitle("/compact");
           setSessionsList((prev) => [newSess, ...prev]);
@@ -572,8 +576,25 @@ export default function useAgentCompletion({
           selectedVariant,
           hasToolsCached,
           buildModeRef.current === "Plan",
-          activeEditingTarget
+          activeEditingTarget,
+          targetAgent
         );
+
+        const responderAgent: string | undefined =
+          prepRes.responding_agent || (targetAgent || undefined);
+
+        if (responderAgent) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === activeAssistantMsgId ? { ...m, senderAgent: responderAgent } : m
+            )
+          );
+          if (responderAgent === "@Manager") {
+            setSessionsList((prev) =>
+              prev.map((s) => (s.id === actualSessionId ? { ...s, has_manager: true } : s))
+            );
+          }
+        }
 
         let messagesPayload = prepRes.messages;
         const activeModelId = prepRes.model || initialInfo.modelId;
@@ -1204,7 +1225,7 @@ export default function useAgentCompletion({
         }
 
         const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-        logAssistantResponse(actualSessionId, cleanFinalToLog, accumulatedCreatedFiles, liveWorkspaceSnapshot).catch((err) =>
+        logAssistantResponse(actualSessionId, cleanFinalToLog, accumulatedCreatedFiles, liveWorkspaceSnapshot, responderAgent).catch((err) =>
           console.error("Failed to log assistant response:", err)
         );
 
@@ -1248,7 +1269,7 @@ export default function useAgentCompletion({
         const defaultName = words.slice(0, 4).join(" ") + (words.length > 4 ? "..." : "");
         
         // Start session creation in the background
-        createSession(defaultName).then(async (newSess) => {
+        createSession(defaultName, createSessionBotId).then(async (newSess) => {
           const realSessionId = newSess.id;
           setCurrentSessionId(realSessionId);
           setChatTitle(defaultName);
@@ -1369,8 +1390,27 @@ export default function useAgentCompletion({
             finalAttachments,
             initialInfo.modelId,
             selectedVariant,
-            hasToolsCached
+            hasToolsCached,
+            undefined,
+            undefined,
+            targetAgent
           );
+
+          const responderAgent: string | undefined =
+            prepRes.responding_agent || (targetAgent || undefined);
+
+          if (responderAgent) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === activeAssistantMsgId ? { ...m, senderAgent: responderAgent } : m
+              )
+            );
+            if (responderAgent === "@Manager") {
+              setSessionsList((prev) =>
+                prev.map((s) => (s.id === currentSessionId ? { ...s, has_manager: true } : s))
+              );
+            }
+          }
 
           let messagesPayload = prepRes.messages;
           const activeModelId = prepRes.model || initialInfo.modelId;
@@ -1978,7 +2018,7 @@ export default function useAgentCompletion({
           }
 
           const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-          logAssistantResponse(currentSessionId!, cleanFinalToLog, accumulatedCreatedFiles, liveWorkspaceSnapshot).catch((err) =>
+          logAssistantResponse(currentSessionId!, cleanFinalToLog, accumulatedCreatedFiles, liveWorkspaceSnapshot, responderAgent).catch((err) =>
             console.error("Failed to log assistant response:", err)
           );
 

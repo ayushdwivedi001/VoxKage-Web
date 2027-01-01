@@ -249,8 +249,9 @@ export async function fetchSessions() {
   return apiRequest("/sessions");
 }
 
-export async function createSession(name: string = "New Chat") {
-  return apiRequest(`/sessions?name=${encodeURIComponent(name)}`, "POST");
+export async function createSession(name: string = "New Chat", botId?: string | null) {
+  const botParam = botId ? `&bot_id=${encodeURIComponent(botId)}` : "";
+  return apiRequest(`/sessions?name=${encodeURIComponent(name)}${botParam}`, "POST");
 }
 
 export async function fetchSessionMessages(sessionId: string) {
@@ -429,7 +430,8 @@ export async function prepareSessionPayload(
   variant: string,
   skipTools?: boolean,
   planMode?: boolean,
-  editingFile?: string | null
+  editingFile?: string | null,
+  targetAgent?: string | null
 ) {
   const options: Intl.DateTimeFormatOptions = {
     weekday: 'long',
@@ -451,7 +453,8 @@ export async function prepareSessionPayload(
     client_time: clientTime,
     skip_tools: !!skipTools,
     plan_mode: !!planMode,
-    editing_file: editingFile || undefined
+    editing_file: editingFile || undefined,
+    target_agent: targetAgent || undefined
   });
 }
 
@@ -465,12 +468,14 @@ export async function logAssistantResponse(
   sessionId: string,
   content: string,
   createdFiles?: Record<string, string>,
-  workspaceSnapshot?: Record<string, any>
+  workspaceSnapshot?: Record<string, any>,
+  senderAgent?: string | null
 ) {
   return apiRequest(`/sessions/${sessionId}/log`, "POST", {
     content,
     created_files: createdFiles,
-    workspace_snapshot: workspaceSnapshot
+    workspace_snapshot: workspaceSnapshot,
+    sender_agent: senderAgent || undefined
   });
 }
 

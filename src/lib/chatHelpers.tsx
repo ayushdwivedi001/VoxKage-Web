@@ -74,6 +74,7 @@ export interface Message {
   id: string;
   role: "user" | "assistant";
   content: string;
+  senderAgent?: string;
   files?: Array<{ name: string; type: string; code: string }>;
   status?: "thinking" | "streaming" | "completed";
   thinkingDuration?: number;

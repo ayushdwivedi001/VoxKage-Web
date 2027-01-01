@@ -2,11 +2,12 @@
 
 import React from "react";
 import { Search, X, MessageSquare } from "lucide-react";
+import { BotSessionRecord } from "./BotSessionsDrawer";
 
 interface SearchModalProps {
   searchQuery: string;
   setSearchQuery: (query: string) => void;
-  sessionsList: any[];
+  sessionsList: BotSessionRecord[];
   searchSelectedIndex: number;
   setSearchSelectedIndex: (idx: number | ((prev: number) => number)) => void;
   onSelectSession: (id: string | null) => void;
@@ -24,8 +25,11 @@ export default function SearchModal({
   onClose,
   getRelativeTime,
 }: SearchModalProps) {
-  const filteredSearchSessions = sessionsList.filter((session) =>
-    session.name.toLowerCase().includes(searchQuery.toLowerCase())
+  const filteredSearchSessions = sessionsList.filter(
+    (session) =>
+      !session.bot_id &&
+      !session.is_scheduled &&
+      session.name.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
   const handleSearchKeyDown = (e: React.KeyboardEvent) => {
@@ -83,7 +87,7 @@ export default function SearchModal({
         <div className="flex-grow max-h-[350px] overflow-y-auto p-2 flex flex-col gap-0.5 custom-chat-scrollbar">
           {filteredSearchSessions.map((session, index) => {
             const isSelected = index === searchSelectedIndex;
-            const relativeTime = getRelativeTime(session.updated_at);
+            const relativeTime = getRelativeTime(session.updated_at || session.created_at || "");
 
             return (
               <div

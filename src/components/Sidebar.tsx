@@ -425,8 +425,8 @@ export default function Sidebar({
 
         {/* === RECENTS CHATS SCROLLABLE AREA === */}
         {isExpanded && (() => {
-          const starredSessions = sessionsList.filter((s) => s.is_starred && !s.is_scheduled);
-          let recentSessions = sessionsList.filter((s) => !s.is_starred && !s.is_scheduled);
+          const starredSessions = sessionsList.filter((s) => s.is_starred && !s.is_scheduled && !s.bot_id);
+          let recentSessions = sessionsList.filter((s) => !s.is_starred && !s.is_scheduled && !s.bot_id);
           const scheduledSessions = sessionsList.filter((s) => s.is_scheduled);
           if (filterType === "alphabetical") {
             recentSessions = [...recentSessions].sort((a, b) => a.name.localeCompare(b.name));

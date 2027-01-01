@@ -46,16 +46,32 @@ def get_db() -> Client:
         raise HTTPException(status_code=500, detail=f"Failed to connect to Supabase: {str(e)}")
 
 # --- Session Management ---
-def create_session(user_id: str, name: str = "New Chat") -> dict:
+def create_session(user_id: str, name: str = "New Chat", bot_id: str | None = None) -> dict:
     db = get_db()
+    clean_bot_id = bot_id.strip() if bot_id and bot_id.strip() else None
     data = {
         "name": name,
-        "user_id": user_id
+        "user_id": user_id,
+        "bot_id": clean_bot_id,
+        "has_manager": bool(clean_bot_id and clean_bot_id.lstrip("@").lower() == "manager"),
     }
     res = execute_with_retry(db.table("sessions").insert(data))
     if not res.data:
         raise HTTPException(status_code=500, detail="Failed to create session.")
     return res.data[0]
+
+
+def mark_session_has_manager(session_id: str, user_id: str) -> None:
+    try:
+        db = get_db()
+        execute_with_retry(
+            db.table("sessions")
+            .update({"has_manager": True})
+            .eq("id", session_id)
+            .eq("user_id", user_id)
+        )
+    except Exception as e:
+        print(f"[-] Warning: Failed to mark session {session_id} has_manager: {e}")
 
 def list_sessions(user_id: str) -> list:
     db = get_db()
@@ -93,13 +109,15 @@ def toggle_session_star(session_id: str, user_id: str, is_starred: bool) -> dict
     return res.data[0]
 
 # --- Messages Management ---
-def log_message(session_id: str, role: str, content: str) -> dict:
+def log_message(session_id: str, role: str, content: str, sender_agent: str | None = None) -> dict:
     db = get_db()
     data = {
         "session_id": session_id,
         "role": role,
         "content": content
     }
+    if sender_agent:
+        data["sender_agent"] = sender_agent
     res = execute_with_retry(db.table("messages").insert(data))
     if not res.data:
         raise HTTPException(status_code=500, detail="Failed to log message.")
@@ -130,12 +148,15 @@ def clone_session_for_user(source_session_id: str, source_owner_id: str, target_
         rows = []
         for idx, msg in enumerate(source_messages):
             content = (msg.get("content") or "").replace(src_prefix, dst_prefix)
-            rows.append({
+            row = {
                 "session_id": new_session_id,
                 "role": msg.get("role", "assistant"),
                 "content": content,
                 "timestamp": (base_time + timedelta(milliseconds=idx)).isoformat(),
-            })
+            }
+            if msg.get("sender_agent"):
+                row["sender_agent"] = msg["sender_agent"]
+            rows.append(row)
         execute_with_retry(db.table("messages").insert(rows))
 
     try:
