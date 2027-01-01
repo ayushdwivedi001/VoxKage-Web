@@ -27,7 +27,15 @@ import { useParams } from "next/navigation";
 
 // Lib/Helpers
 import { Attachment } from "@/components/MessageAttachmentsRow";
-import { computeSessionFiles, mergeWorkspaceFiles, Message, WorkspaceFileEntry } from "@/lib/chatHelpers";
+import {
+  applyBotSocketEventToMessages,
+  BotSocketEvent,
+  computeSessionFiles,
+  mapDbMessageToUi,
+  mergeWorkspaceFiles,
+  Message,
+  WorkspaceFileEntry,
+} from "@/lib/chatHelpers";
 import { getGreeting, extractNameFromEmail, getRelativeTime } from "@/lib/greetings";
 import { mapModelsList } from "@/lib/modelsHelper";
 import {
@@ -44,8 +52,10 @@ import {
   fetchSharedSession,
   cloneSharedSession,
   fetchSessionMessages,
+  WS_BACKEND_URL,
   UserMemoryItem,
 } from "@/lib/api";
+import { refreshBotsStore, resetBotsStore, setBotsStore } from "@/lib/botsRegistry";
 
 export default function Home() {
   const params = useParams();
@@ -153,6 +163,12 @@ export default function Home() {
   const [botEditingFile, setBotEditingFile] = useState<string | null>(null);
   const [botActiveFileVersions, setBotActiveFileVersions] = useState<{ [name: string]: number }>({});
   const botAbortControllerRef = useRef<AbortController | null>(null);
+  const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
+  const [liveSyncedWorkerUpdate, setLiveSyncedWorkerUpdate] = useState<{
+    sessionId: string;
+    event: BotSocketEvent;
+  } | null>(null);
+  const userWsRef = useRef<WebSocket | null>(null);
 
   // Panel resizing custom hook
   const { rightPanelWidth, handlePointerDown } = usePanelResizer(480);
@@ -163,6 +179,7 @@ export default function Home() {
     try {
       const sess = await fetchSessions();
       chatSessions.setSessionsList(sess);
+      refreshBotsStore().catch(() => {});
 
       const boot = await fetchBootPayload();
 
@@ -282,6 +299,8 @@ export default function Home() {
       setBotMessages([]);
       setBotWorkspaceFiles({});
       setBotIsChatActive(false);
+      setSelectedBotId(null);
+      resetBotsStore();
     },
   });
 
@@ -401,14 +420,7 @@ export default function Home() {
     setBotIsSessionLoading(true);
     try {
       const { messages: history, workspaceFiles: loadedWs } = await fetchSessionMessages(sessionId);
-      const mapped: Message[] = history.map((m: any) => ({
-        id: m.id,
-        role: m.role,
-        content: m.content,
-        senderAgent: m.sender_agent || undefined,
-        status: "completed" as const,
-        thinkingSteps: [],
-      }));
+      const mapped: Message[] = history.map(mapDbMessageToUi);
       setBotMessages(mapped);
       setBotWorkspaceFiles(loadedWs || {});
     } catch (e) {
@@ -457,6 +469,162 @@ export default function Home() {
   const managerVisibleSessions = chatSessions.sessionsList.filter(
     (s) => !s.is_scheduled && (s.bot_id === "@Manager" || s.has_manager)
   );
+
+  // Live mirrors for persistent user-level WebSocket listener & presence tracking
+  const liveRefs = useRef({
+    currentSessionId: chatSessions.currentSessionId,
+    botSessionId,
+    activeView,
+    selectedBotId,
+  });
+  useEffect(() => {
+    liveRefs.current = {
+      currentSessionId: chatSessions.currentSessionId,
+      botSessionId,
+      activeView,
+      selectedBotId,
+    };
+    const ws = userWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "presence",
+            view: activeView,
+            bot_id: activeView === "bots" ? selectedBotId : null,
+            session_id: activeView === "bots" ? botSessionId : chatSessions.currentSessionId,
+            visible: typeof document !== "undefined" ? document.visibilityState === "visible" : true,
+          })
+        );
+      } catch {}
+    }
+  }, [activeView, selectedBotId, chatSessions.currentSessionId, botSessionId]);
+
+  useEffect(() => {
+    if (!auth.isLoggedIn) {
+      if (userWsRef.current) {
+        userWsRef.current.close();
+        userWsRef.current = null;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const sendPresence = (ws: WebSocket) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const snap = liveRefs.current;
+      try {
+        ws.send(
+          JSON.stringify({
+            type: "presence",
+            view: snap.activeView,
+            bot_id: snap.activeView === "bots" ? snap.selectedBotId : null,
+            session_id: snap.activeView === "bots" ? snap.botSessionId : snap.currentSessionId,
+            visible: typeof document !== "undefined" ? document.visibilityState === "visible" : true,
+          })
+        );
+      } catch {}
+    };
+
+    const connectUserWs = () => {
+      const token = getToken();
+      if (!token || cancelled) return;
+      const ws = new WebSocket(`${WS_BACKEND_URL}/ws/user?token=${encodeURIComponent(token)}`);
+      userWsRef.current = ws;
+
+      ws.onopen = () => sendPresence(ws);
+
+      ws.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type === "ping") {
+            ws.send(JSON.stringify({ type: "pong" }));
+            return;
+          }
+          if (data.type === "bots_updated" && Array.isArray(data.bots)) {
+            setBotsStore(data.bots);
+            return;
+          }
+          if (data.type === "session_tasks_updated" && data.session_id && Array.isArray(data.tasks)) {
+            agentCompletion.setSessionTasks(data.session_id, data.tasks);
+            return;
+          }
+          if (
+            data.session_id &&
+            (data.type === "messages_synced" ||
+              data.type === "bot_stream_start" ||
+              data.type === "bot_thinking_step" ||
+              data.type === "bot_stream_delta" ||
+              data.type === "bot_stream_done" ||
+              data.type === "bot_message_appended" ||
+              data.type === "hud_log")
+          ) {
+            setLiveSyncedWorkerUpdate({ sessionId: data.session_id, event: data });
+
+            if (data.session_id === liveRefs.current.currentSessionId) {
+              chatSessions.setMessages((prev) => applyBotSocketEventToMessages(prev, data));
+            }
+            if (data.session_id === liveRefs.current.botSessionId) {
+              setBotMessages((prev) => applyBotSocketEventToMessages(prev, data));
+            }
+            return;
+          }
+          if (data.type === "mission_dispatched") {
+            if (data.session_id === liveRefs.current.currentSessionId) {
+              agentCompletion.setIsStreaming(false);
+            }
+            if (data.session_id === liveRefs.current.botSessionId) {
+              botAgentCompletion.setIsStreaming(false);
+            }
+            fetchSessions().then((s) => chatSessions.setSessionsList(s)).catch(() => {});
+            return;
+          }
+          if (data.type === "mission_completed" || data.type === "tool_failed") {
+            if (data.session_id === liveRefs.current.currentSessionId) {
+              agentCompletion.setIsStreaming(false);
+              agentCompletion.activeMissionIdRef.current = null;
+              chatSessions.setMessages((prev) =>
+                prev.filter((m, idx) => !(idx === prev.length - 1 && m.status === "thinking" && !m.content))
+              );
+            }
+            if (data.session_id === liveRefs.current.botSessionId) {
+              botAgentCompletion.setIsStreaming(false);
+              botAgentCompletion.activeMissionIdRef.current = null;
+              setBotMessages((prev) =>
+                prev.filter((m, idx) => !(idx === prev.length - 1 && m.status === "thinking" && !m.content))
+              );
+            }
+            fetchSessions().then((s) => chatSessions.setSessionsList(s)).catch(() => {});
+          }
+        } catch {}
+      };
+
+      ws.onclose = () => {
+        if (!cancelled) {
+          reconnectTimer = setTimeout(connectUserWs, 3500);
+        }
+      };
+    };
+
+    const handleVisibility = () => {
+      if (userWsRef.current) sendPresence(userWsRef.current);
+    };
+
+    connectUserWs();
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", handleVisibility);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (userWsRef.current) {
+        userWsRef.current.close();
+        userWsRef.current = null;
+      }
+    };
+  }, [auth.isLoggedIn]);
 
   // Load settings on mount & instant models cache hydration
   useEffect(() => {
@@ -508,13 +676,7 @@ export default function Home() {
       .then((data) => {
         if (cancelled) return;
         setSharedSessionTitle(data.session?.name || "Shared Chat");
-        const mapped: Message[] = (data.messages || []).map((m: any) => ({
-          id: m.id,
-          role: m.role,
-          content: m.content,
-          status: "completed" as const,
-          thinkingSteps: [],
-        }));
+        const mapped: Message[] = (data.messages || []).map(mapDbMessageToUi);
         setSharedMessages(mapped);
         setSharedWorkspaceFiles(data.workspaceFiles || {});
         setSharedContextPercent(data.contextPercent || 0);
@@ -1002,12 +1164,15 @@ export default function Home() {
           <div className="flex-1 min-w-0 h-full overflow-hidden">
             <VoxBotsWorkspace
               onToggleSidebar={() => setSidebarExpanded((prev) => !prev)}
+              selectedBotId={selectedBotId}
+              onSelectBotId={setSelectedBotId}
               selectedModel={selectedModel}
               setSelectedModel={setSelectedModel}
               selectedVariant={selectedVariant}
               setSelectedVariant={setSelectedVariant}
               modelsList={modelsList}
               onOpenMoreModels={() => setMoreModelsModalOpen(true)}
+              onToggleFavourite={handleToggleFavourite}
               attachments={botAttachmentsManager.attachments}
               uploadingStates={botAttachmentsManager.uploadingStates}
               onUpload={botAttachmentsManager.handleUploadAttachment}
@@ -1046,6 +1211,7 @@ export default function Home() {
               sessionArtifacts={botSessionArtifacts}
               onSetShowArtifactsPanel={setShowArtifactsPanel}
               onSetJumpToLine={setJumpToLine}
+              liveSyncedSessionUpdate={liveSyncedWorkerUpdate}
             />
           </div>
 

@@ -588,5 +588,33 @@ TOOLS_SCHEMA = [
                 }
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_manager_status",
+            "description": "Check @Manager's real-time operational availability, whether @Manager or any specialist bots are currently busy on background missions, and inspect their live todo progress.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_manager",
+            "description": "Send a direct question to @Manager (inside VoxBots) and receive @Manager's authentic reply about active tasks, worker bot findings, or availability.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "Concise question for @Manager (e.g. 'Are you currently busy with any tasks, and what is @Deals working on?')."
+                    }
+                },
+                "required": ["question"]
+            }
+        }
     }
 ]

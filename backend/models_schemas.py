@@ -91,6 +91,8 @@ class LogAssistantResponseRequest(BaseModel):
     created_files: Optional[dict] = None
     workspace_snapshot: Optional[dict] = None
     sender_agent: Optional[str] = None
+    thinking_steps: Optional[List[dict]] = None
+    thinking_duration: Optional[float] = None
 
 
 class EditMessageRequest(BaseModel):
@@ -119,6 +121,37 @@ class UpdateScheduleRequest(BaseModel):
     timezone: Optional[str] = None
     retrieval_method: Optional[str] = None
     is_active: Optional[bool] = None
+
+
+class CreateBotRequest(BaseModel):
+    name: str
+    instructions: str
+    assigned_model: Optional[str] = None
+
+
+class UpdateBotRequest(BaseModel):
+    name: Optional[str] = None
+    instructions: Optional[str] = None
+    assigned_model: Optional[str] = None
+
+
+class StartManagerMissionRequest(BaseModel):
+    origin_session_id: Optional[str] = None
+    message: str
+    model: Optional[str] = "Auto Free"
+    variant: Optional[str] = "Max"
+    attachments: Optional[List[dict]] = []
+    client_time: Optional[str] = None
+    source: Optional[str] = "bots"  # "home" or "bots"
+
+
+class DirectBotMessageRequest(BaseModel):
+    message: str
+    model: Optional[str] = None
+    variant: Optional[str] = "Max"
+    attachments: Optional[List[dict]] = []
+    client_time: Optional[str] = None
+
 
 
 class WordDocCreateRequest(BaseModel):

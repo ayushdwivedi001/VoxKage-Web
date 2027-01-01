@@ -1,0 +1,2476 @@
+import asyncio
+import json
+import os
+import re
+import time
+import uuid
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+import httpx
+
+from config import manager
+from database import (
+    cleanup_mission_temporary_bots,
+    create_agent_mission,
+    create_session,
+    create_user_bot,
+    ensure_manager_bot,
+    get_agent_mission,
+    get_db,
+    get_session,
+    get_session_messages,
+    get_system_kilo_api_key,
+    get_user_bot_by_handle,
+    get_user_settings_profile,
+    list_active_user_missions,
+    list_user_bots,
+    log_message,
+    mark_session_has_manager,
+    normalize_bot_handle,
+    update_agent_mission,
+    update_user_bot,
+)
+from kilo_client import (
+    DEFAULT_KILO_FALLBACK_MODEL,
+    KILO_API_GATEWAY_URL,
+    get_kilo_model_dynamic,
+)
+from memory_engine import recall_user
+from prompt_utils import (
+    get_manager_system_prompt,
+    get_worker_system_prompt,
+    sanitize_history_roles,
+)
+from tool_schemas import TOOLS_SCHEMA
+
+# Rate-limit & concurrency guardrails for zero-OpEx free architecture
+SWARM_LLM_SEMAPHORE = asyncio.Semaphore(4)
+MAX_CONCURRENT_MISSION_WORKERS = 8
+DEFAULT_MAX_WORKER_STEPS = 18
+MAX_INTER_AGENT_EXCHANGES = 20
+
+# Track active mission tasks cleanly for cancellation and synthesis locking
+ACTIVE_MISSION_TASKS: dict[str, list[asyncio.Task]] = {}
+MISSION_SYNTHESIS_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _get_synthesis_lock(mission_id: str) -> asyncio.Lock:
+    lock = MISSION_SYNTHESIS_LOCKS.get(mission_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        MISSION_SYNTHESIS_LOCKS[mission_id] = lock
+    return lock
+
+
+async def _broadcast_bots_snapshot(user_id: str):
+    bots = await asyncio.to_thread(list_user_bots, user_id)
+    await manager.broadcast_to_user(user_id, {
+        "type": "bots_updated",
+        "bots": bots,
+    })
+
+
+async def _broadcast_session_messages(user_id: str, session_id: str):
+    msgs = await asyncio.to_thread(get_session_messages, session_id)
+    await manager.broadcast_to_user(user_id, {
+        "type": "messages_synced",
+        "session_id": session_id,
+        "messages": msgs,
+    })
+
+
+def _extract_domain(url: str) -> str:
+    try:
+        host = urlparse(url).netloc.lower()
+        return host[4:] if host.startswith("www.") else host
+    except Exception:
+        return ""
+
+
+def _new_stream_id(prefix: str) -> str:
+    return f"stream-{prefix}-{uuid.uuid4().hex[:10]}"
+
+
+def _upsert_step(steps_acc: list[dict], step_dict: dict, complete_prior: bool = True) -> dict:
+    if complete_prior:
+        for s in steps_acc:
+            if s.get("id") != step_dict.get("id") and s.get("status") == "pending":
+                s["status"] = "success"
+    for idx, s in enumerate(steps_acc):
+        if s.get("id") == step_dict.get("id"):
+            steps_acc[idx] = dict(step_dict)
+            return steps_acc[idx]
+    steps_acc.append(dict(step_dict))
+    return steps_acc[-1]
+
+
+async def _emit_bot_stream_start(
+    user_id: str,
+    session_id: str,
+    stream_id: str,
+    sender_agent: str | None,
+    thinking_steps: list[dict] | None = None,
+):
+    await manager.broadcast_to_user(user_id, {
+        "type": "bot_stream_start",
+        "session_id": session_id,
+        "stream_id": stream_id,
+        "sender_agent": sender_agent,
+        "thinking_steps": [dict(s) for s in (thinking_steps or [])],
+        "thinking_start": int(time.time() * 1000),
+    })
+
+
+async def _emit_bot_thinking_step(
+    user_id: str,
+    session_id: str,
+    stream_id: str,
+    step_dict: dict,
+    steps_acc: list[dict],
+    sender_agent: str | None = None,
+    complete_prior: bool = True,
+):
+    saved = _upsert_step(steps_acc, step_dict, complete_prior=complete_prior)
+    await manager.broadcast_to_user(user_id, {
+        "type": "bot_thinking_step",
+        "session_id": session_id,
+        "stream_id": stream_id,
+        "sender_agent": sender_agent,
+        "step": dict(saved),
+    })
+
+
+async def _emit_bot_stream_delta(
+    user_id: str,
+    session_id: str,
+    stream_id: str,
+    delta_text: str,
+    sender_agent: str | None = None,
+):
+    if not delta_text:
+        return
+    await manager.broadcast_to_user(user_id, {
+        "type": "bot_stream_delta",
+        "session_id": session_id,
+        "stream_id": stream_id,
+        "sender_agent": sender_agent,
+        "content": delta_text,
+    })
+
+
+async def _emit_bot_stream_done(
+    user_id: str,
+    session_id: str,
+    stream_id: str,
+    thinking_duration: float,
+    steps_acc: list[dict],
+    sender_agent: str | None = None,
+    final_content: str | None = None,
+    message_id: str | None = None,
+):
+    for s in steps_acc:
+        if s.get("status") == "pending":
+            s["status"] = "success"
+    payload: dict = {
+        "type": "bot_stream_done",
+        "session_id": session_id,
+        "stream_id": stream_id,
+        "sender_agent": sender_agent,
+        "thinking_duration": round(float(thinking_duration), 2),
+        "thinking_steps": [dict(s) for s in steps_acc],
+    }
+    if final_content is not None:
+        payload["content"] = final_content
+    if message_id:
+        payload["message_id"] = str(message_id)
+    await manager.broadcast_to_user(user_id, payload)
+
+
+async def _emit_bot_message_appended(user_id: str, session_id: str, message_row: dict):
+    await manager.broadcast_to_user(user_id, {
+        "type": "bot_message_appended",
+        "session_id": session_id,
+        "message": message_row,
+    })
+
+
+def _split_think_and_visible(raw: str) -> tuple[str, str]:
+    """Splits inline <think>/<thinking> blocks and DSML markers from visible reply prose."""
+    if not raw:
+        return "", ""
+    thought_parts: list[str] = []
+
+    def _collect(match):
+        inner = (match.group(1) or "").strip()
+        if inner:
+            thought_parts.append(inner)
+        return ""
+
+    cleaned = re.sub(r"<thinking>([\s\S]*?)</thinking>", _collect, raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"<think>([\s\S]*?)</think>", _collect, cleaned, flags=re.IGNORECASE)
+
+    # Handle still-open trailing <think>/<thinking> tag while streaming
+    open_match = re.search(r"<thinking?>([\s\S]*)$", cleaned, flags=re.IGNORECASE)
+    if open_match:
+        tail = (open_match.group(1) or "").strip()
+        if tail:
+            thought_parts.append(tail)
+        cleaned = cleaned[: open_match.start()]
+
+    # Hide partial or full DSML invocation blocks from visible output
+    dsml_idx = re.search(r"<[｜|?]{1,2}DSML", cleaned)
+    if dsml_idx:
+        cleaned = cleaned[: dsml_idx.start()]
+
+    return cleaned, "\n\n".join(thought_parts)
+
+
+def _step_from_tool_call(tc_id: str, fn: str, args: dict, bot_handle: str) -> dict:
+    from agent_loop import get_tool_label
+
+    if fn == "web_search_parallel":
+        queries = [str(q) for q in (args.get("queries") or []) if str(q).strip()]
+        return {
+            "id": tc_id,
+            "label": f"Parallel search ({len(queries)} queries)",
+            "shortLabel": f"{bot_handle} searching web ({len(queries)} queries)...",
+            "status": "pending",
+            "type": "search",
+            "items": [{"query": q} for q in queries],
+        }
+    if fn in ("web_search", "web_search_deep"):
+        q = str(args.get("query") or "").strip()
+        is_deep = fn == "web_search_deep"
+        return {
+            "id": tc_id,
+            "label": f"{'Deep research' if is_deep else 'Search'}: {q}",
+            "shortLabel": f"{bot_handle} {'researching' if is_deep else 'searching'}: {q[:60]}...",
+            "status": "pending",
+            "type": "search",
+            "items": [{"query": q}] if q else [],
+        }
+    if fn == "web_fetch_parallel":
+        urls = [str(u) for u in (args.get("urls") or []) if str(u).strip()]
+        return {
+            "id": tc_id,
+            "label": f"Reading {len(urls)} web pages",
+            "shortLabel": f"{bot_handle} reading {len(urls)} sources...",
+            "status": "pending",
+            "type": "fetch",
+            "items": [{"url": u, "title": _extract_domain(u) or u, "domain": _extract_domain(u)} for u in urls],
+        }
+    if fn == "web_fetch":
+        u = str(args.get("url") or "").strip()
+        dom = _extract_domain(u) or u
+        return {
+            "id": tc_id,
+            "label": f"Reading: {dom}",
+            "shortLabel": f"{bot_handle} reading {dom}...",
+            "status": "pending",
+            "type": "fetch",
+            "items": [{"url": u, "title": dom, "domain": dom}] if u else [],
+        }
+    if fn == "update_my_todos":
+        done = args.get("completed_tasks") or []
+        return {
+            "id": tc_id,
+            "label": f"Updated task checklist ({len(done)} completed)" if done else "Initialized task checklist",
+            "shortLabel": f"{bot_handle} updating checklist...",
+            "status": "pending",
+            "type": "tool",
+        }
+    if fn == "message_peer_bot":
+        th = str(args.get("target_handle") or "@Manager")
+        return {
+            "id": tc_id,
+            "label": f"Messaged {th}",
+            "shortLabel": f"{bot_handle} messaging {th}...",
+            "status": "pending",
+            "type": "tool",
+            "thoughtText": str(args.get("message") or "")[:300],
+        }
+    step_type = "mcp" if "__" in fn else ("code" if "code_file" in fn or "preview" in fn else "tool")
+    label = get_tool_label(fn, args)
+    return {
+        "id": tc_id,
+        "label": label,
+        "shortLabel": f"{bot_handle}: {label}",
+        "status": "pending",
+        "type": step_type,
+        "toolName": fn,
+        "args": args if step_type == "mcp" else None,
+    }
+
+
+def _finalize_step_from_tool_result(step_dict: dict, fn: str, out_str: str) -> dict:
+    updated = dict(step_dict)
+    is_err = bool(out_str and out_str.startswith("Error"))
+    items = list(updated.get("items") or [])
+    seen_urls = {i.get("url") for i in items if i.get("url")}
+
+    try:
+        parsed = json.loads(out_str) if out_str and not is_err else None
+        if isinstance(parsed, dict) and parsed.get("status") == "error":
+            is_err = True
+        rows = parsed if isinstance(parsed, list) else (parsed.get("results") if isinstance(parsed, dict) and isinstance(parsed.get("results"), list) else [])
+        for r in rows[:15]:
+            if isinstance(r, dict) and (r.get("url") or r.get("title")):
+                u = str(r.get("url") or "")
+                if u and u in seen_urls:
+                    continue
+                if u:
+                    seen_urls.add(u)
+                items.append({
+                    "title": str(r.get("title") or _extract_domain(u) or u),
+                    "url": u,
+                    "domain": _extract_domain(u),
+                    "snippet": str(r.get("snippet") or "")[:200],
+                })
+    except Exception:
+        pass
+
+    updated["status"] = "failed" if is_err else "success"
+    if items:
+        updated["items"] = items
+    return updated
+
+
+async def _broadcast_session_tasks(user_id: str, session_id: str, todos: list):
+    formatted = [
+        {
+            "id": str(t.get("id") or f"task-{i + 1}"),
+            "text": str(t.get("text") or ""),
+            "status": str(t.get("status") or "pending"),
+        }
+        for i, t in enumerate(todos or [])
+    ]
+    await manager.broadcast_to_user(user_id, {
+        "type": "session_tasks_updated",
+        "session_id": session_id,
+        "tasks": formatted,
+    })
+
+
+def _build_todo_list(raw_tasks: list[str], active_idx: int | None = 1) -> list[dict]:
+    result = []
+    for idx, text in enumerate(raw_tasks or [], start=1):
+        clean = str(text or "").strip()
+        if not clean:
+            continue
+        status = "in_progress" if active_idx == idx else "pending"
+        result.append({"id": f"todo-{idx}", "text": clean, "status": status})
+    return result
+
+
+def _apply_todo_progress(
+    existing_todos: list[dict],
+    new_tasks: list[str] | None = None,
+    completed_tasks: list[int] | None = None,
+    current_task: int | None = None,
+) -> list[dict]:
+    if new_tasks:
+        todos = _build_todo_list(new_tasks, active_idx=current_task or 1)
+    else:
+        todos = [dict(t) for t in (existing_todos or [])]
+
+    done_set = {int(x) for x in (completed_tasks or []) if isinstance(x, (int, float)) or str(x).isdigit()}
+    for idx, t in enumerate(todos, start=1):
+        if idx in done_set:
+            t["status"] = "completed"
+        elif current_task is not None and idx == int(current_task):
+            t["status"] = "in_progress"
+        elif t.get("status") == "in_progress" and current_task is not None:
+            t["status"] = "pending"
+    return todos
+
+
+async def _call_kilo_chat(
+    messages: list[dict],
+    model_key: str,
+    variant: str = "Max",
+    tools: list[dict] | None = None,
+    user_id: str | None = None,
+    timeout: float = 150.0,
+    on_token=None,
+    on_reasoning=None,
+    meta_out: dict | None = None,
+) -> tuple[str, list[dict]]:
+    """
+    Executes one completion turn against Kilo AI Gateway inside SWARM_LLM_SEMAPHORE(4)
+    with HTTP 429 exponential backoff retries, live reasoning/token callbacks, and kilo-auto/free fallback.
+    """
+    from agent_loop import get_variant_overrides, parse_dsml_tool_calls
+
+    api_key = get_system_kilo_api_key()
+    if not api_key:
+        raise RuntimeError("KILO_API_KEY is not configured on backend.")
+
+    primary_model_id = await get_kilo_model_dynamic(model_key or "Auto Free", api_key=api_key)
+    variant_params = get_variant_overrides(variant)
+
+    strategies = [primary_model_id]
+    if primary_model_id != DEFAULT_KILO_FALLBACK_MODEL:
+        strategies.append(DEFAULT_KILO_FALLBACK_MODEL)
+
+    last_err = ""
+    for target_model in strategies:
+        payload: dict = {
+            "model": target_model,
+            "messages": messages,
+            "stream": True,
+        }
+        payload.update(variant_params)
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        for attempt in range(3):
+            raw_text = ""
+            native_reasoning = ""
+            tool_calls: list[dict] = []
+            got_stream = False
+            emitted_visible_len = 0
+            last_reasoning_emit = 0.0
+            try:
+                async with SWARM_LLM_SEMAPHORE:
+                    async with httpx.AsyncClient(http2=False, timeout=timeout) as client:
+                        async with client.stream(
+                            "POST",
+                            f"{KILO_API_GATEWAY_URL}/chat/completions",
+                            headers={
+                                "Content-Type": "application/json",
+                                "Authorization": f"Bearer {api_key}",
+                            },
+                            json=payload,
+                        ) as response:
+                            if response.status_code == 429:
+                                err_bytes = await response.aread()
+                                wait_sec = (attempt + 1) * 3
+                                last_err = f"HTTP 429: {err_bytes.decode('utf-8', errors='ignore')[:180]}"
+                                await asyncio.sleep(wait_sec)
+                                continue
+                            if response.status_code != 200:
+                                err_bytes = await response.aread()
+                                last_err = f"HTTP {response.status_code}: {err_bytes.decode('utf-8', errors='ignore')[:200]}"
+                                break
+
+                            async for line in response.aiter_lines():
+                                clean_line = line.strip()
+                                if clean_line.startswith("data:"):
+                                    clean_line = clean_line[5:].strip()
+                                if not clean_line or clean_line == "[DONE]":
+                                    continue
+                                try:
+                                    chunk = json.loads(clean_line)
+                                    choices = chunk.get("choices")
+                                    if not choices:
+                                        continue
+                                    delta = choices[0].get("delta") or {}
+
+                                    r_delta = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                                    if r_delta:
+                                        native_reasoning += r_delta
+                                        got_stream = True
+
+                                    if delta.get("tool_calls"):
+                                        got_stream = True
+                                        for tc in delta["tool_calls"]:
+                                            tc_idx = tc.get("index", 0)
+                                            while len(tool_calls) <= tc_idx:
+                                                tool_calls.append({
+                                                    "id": f"call_{tc_idx}_{len(tool_calls)}",
+                                                    "type": "function",
+                                                    "function": {"name": "", "arguments": ""},
+                                                })
+                                            if tc.get("id"):
+                                                tool_calls[tc_idx]["id"] = tc["id"]
+                                            if tc.get("function", {}).get("name"):
+                                                tool_calls[tc_idx]["function"]["name"] = tc["function"]["name"]
+                                            if tc.get("function", {}).get("arguments"):
+                                                tool_calls[tc_idx]["function"]["arguments"] += tc["function"]["arguments"]
+
+                                    if delta.get("content"):
+                                        raw_text += delta["content"]
+                                        got_stream = True
+
+                                    visible_now, tag_reasoning = _split_think_and_visible(raw_text)
+                                    merged_reasoning = "\n\n".join(
+                                        p for p in (native_reasoning.strip(), tag_reasoning.strip()) if p
+                                    )
+
+                                    now_ts = time.monotonic()
+                                    if on_reasoning and merged_reasoning and (now_ts - last_reasoning_emit) >= 0.35:
+                                        last_reasoning_emit = now_ts
+                                        await on_reasoning(merged_reasoning)
+
+                                    if on_token and not tool_calls and len(visible_now) > emitted_visible_len:
+                                        delta_vis = visible_now[emitted_visible_len:]
+                                        emitted_visible_len = len(visible_now)
+                                        await on_token(delta_vis)
+                                except json.JSONDecodeError:
+                                    continue
+
+                if got_stream or raw_text or tool_calls:
+                    clean_vis, tag_reasoning = _split_think_and_visible(raw_text)
+                    _, dsml = parse_dsml_tool_calls(raw_text)
+                    if dsml:
+                        tool_calls.extend(dsml)
+                    merged_final_r = "\n\n".join(
+                        p for p in (native_reasoning.strip(), tag_reasoning.strip()) if p
+                    )
+                    if on_reasoning and merged_final_r:
+                        await on_reasoning(merged_final_r)
+                    if on_token and not tool_calls and len(clean_vis) > emitted_visible_len:
+                        await on_token(clean_vis[emitted_visible_len:])
+                    if meta_out is not None:
+                        meta_out["reasoning"] = merged_final_r
+                    return clean_vis.strip(), tool_calls
+            except Exception as exc:
+                last_err = str(exc)
+                await asyncio.sleep(1.5)
+
+    raise RuntimeError(f"Kilo AI completion failed across models: {last_err}")
+
+
+def _build_mcp_context_and_tools(user_id: str) -> tuple[str, list[dict]]:
+    mcp_info = ""
+    mcp_tools: list[dict] = []
+    try:
+        profile = get_user_settings_profile(user_id) or {}
+        connections = profile.get("mcp_connections") or {}
+        if connections:
+            mcp_info = "\n--- ACTIVE MCP CONNECTIONS ---\n"
+            for provider, conn in connections.items():
+                if provider == "gmail":
+                    mcp_info += "- Gmail is connected via OAuth ('gmail__search_threads', 'gmail__get_thread', 'gmail__create_draft', 'gmail__list_drafts').\n"
+                    from mcp_servers.gmail.gmail_mcp import GMAIL_TOOLS
+                    t_list = GMAIL_TOOLS
+                elif provider in ("microsoft_word", "word"):
+                    mcp_info += "- Microsoft Word MCP is connected.\n"
+                    from word_mcp import WORD_TOOLS
+                    t_list = WORD_TOOLS
+                else:
+                    mcp_info += f"- {provider.title()} is connected.\n"
+                    t_list = conn.get("tools") if isinstance(conn.get("tools"), list) and conn["tools"] and isinstance(conn["tools"][0], dict) else []
+
+                for t in t_list:
+                    mcp_tools.append({
+                        "type": "function",
+                        "function": {
+                            "name": f"{provider}__{t['name']}",
+                            "description": f"[{provider.upper()} MCP] {t['description']}",
+                            "parameters": t.get("inputSchema") or {"type": "object", "properties": {}},
+                        },
+                    })
+    except Exception as e:
+        print(f"[-] Swarm MCP inspection warning: {e}")
+    return mcp_info, mcp_tools
+
+
+MANAGER_ONLY_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "hire_temporary_bot",
+            "description": "Hire a concise temporary specialist worker bot when NO existing idle permanent bot satisfies the sub-task. Use short single-word handles (e.g. 'Deals', 'Specs', 'Analyst') and hire only the minimal number truly needed. Automatically inherits the user's selected chat model.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Short single-word bot handle (e.g. 'Deals', 'Verifier'). Leading @ is added automatically.",
+                    },
+                    "instructions": {
+                        "type": "string",
+                        "description": "Focused, concrete mission instructions telling this worker exactly what to research, produce, and verify.",
+                    },
+                },
+                "required": ["name", "instructions"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delegate_task",
+            "description": "Assign a task with an initial concise todo list to an existing idle permanent bot OR a temporary bot you just hired. Starts the worker asynchronously right away so you can delegate other bots in parallel.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bot_handle": {
+                        "type": "string",
+                        "description": "Exact bot handle (e.g. '@Researcher' or '@Deals').",
+                    },
+                    "task_instruction": {
+                        "type": "string",
+                        "description": "Specific actionable prompt and expected deliverable format for the worker.",
+                    },
+                    "todo_items": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Short focused checklist of 2 to 5 concrete steps for this bot.",
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional sibling worker handles (e.g. ['@Researcher']) whose reports must complete before this bot begins verifying/processing.",
+                    },
+                },
+                "required": ["bot_handle", "task_instruction", "todo_items"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_bot_todos",
+            "description": "Create or tick off @Manager's own live todo checklist for this mission.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {"type": "array", "items": {"type": "string"}},
+                    "completed_tasks": {"type": "array", "items": {"type": "integer"}},
+                    "current_task": {"type": "integer"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_bots_status",
+            "description": "Inspect real-time live status, step counters, todo lists, and latest outputs of all active and permanent bots.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+WORKER_COORDINATION_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "update_my_todos",
+            "description": "Tick off completed items (1-based) or update your active todo list in real time before moving to your next step.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {"type": "array", "items": {"type": "string"}},
+                    "completed_tasks": {"type": "array", "items": {"type": "integer"}},
+                    "current_task": {"type": "integer"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "message_peer_bot",
+            "description": "Send a brief coordination question or data handoff to another active worker bot on this mission or @Manager (subject to strict 20-message exchange limit).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_handle": {"type": "string", "description": "Peer bot handle such as '@Verifier' or '@Manager'."},
+                    "message": {"type": "string", "description": "Concise coordination message or question."},
+                },
+                "required": ["target_handle", "message"],
+            },
+        },
+    },
+]
+
+
+async def _send_offline_gmail_report(user_id: str, mission_goal: str, report_text: str):
+    try:
+        from scheduler import refresh_gmail_token, send_email_direct
+
+        access_token = await refresh_gmail_token(user_id)
+        gmail_address = user_id
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                prof = await client.get(
+                    "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                if prof.status_code == 200:
+                    gmail_address = prof.json().get("emailAddress") or user_id
+        except Exception:
+            pass
+
+        short_goal = (mission_goal[:55] + "...") if len(mission_goal) > 55 else mission_goal
+        subject = f"VoxKage @Manager Completed: {short_goal}"
+        body_html = (
+            f"<h2>@Manager Mission Complete</h2>"
+            f"<p><strong>Task:</strong> {mission_goal}</p>"
+            f"<hr/><div>{report_text.replace(chr(10), '<br/>')}</div>"
+        )
+        await send_email_direct(gmail_address, subject, body_html, access_token)
+        print(f"[+] [@Manager] Offline Gmail briefing sent to {gmail_address}.")
+    except Exception as mail_err:
+        print(f"[-] [@Manager] Offline Gmail notification skipped/failed: {mail_err}")
+
+
+async def _increment_unread_if_not_viewing(user_id: str, bot: dict, origin_session_id: str | None = None):
+    bot_id = bot.get("id")
+    if not bot_id:
+        return
+    viewing_bot = manager.is_user_viewing_bot(user_id, bot_id)
+    viewing_origin = bool(origin_session_id and manager.is_user_viewing_session(user_id, origin_session_id))
+    if viewing_bot or viewing_origin:
+        if bot.get("unread_count", 0) != 0:
+            await asyncio.to_thread(update_user_bot, user_id, bot_id, {"unread_count": 0})
+            await _broadcast_bots_snapshot(user_id)
+        return
+
+    new_count = int(bot.get("unread_count") or 0) + 1
+    await asyncio.to_thread(update_user_bot, user_id, bot_id, {"unread_count": new_count})
+    await _broadcast_bots_snapshot(user_id)
+
+
+async def finalize_mission_synthesis(user_id: str, mission_id: str):
+    """Runs @Manager final synthesis once all mission workers finish, notifies user, and deletes temporary bots."""
+    lock = _get_synthesis_lock(mission_id)
+    async with lock:
+        mission = await asyncio.to_thread(get_agent_mission, mission_id)
+        if not mission or mission.get("status") != "running":
+            return
+
+        worker_handles = mission.get("worker_handles") or []
+        worker_results = mission.get("worker_results") or {}
+        if worker_handles and any(h not in worker_results for h in worker_handles):
+            return
+
+        await asyncio.to_thread(update_agent_mission, mission_id, {"status": "synthesizing"})
+        manager_bot = await asyncio.to_thread(ensure_manager_bot, user_id)
+        origin_session_id = str(mission["origin_session_id"])
+
+        synth_start = time.monotonic()
+        synth_stream_id = _new_stream_id("mgr-synth")
+        synth_steps: list[dict] = []
+
+        await _emit_bot_stream_start(user_id, origin_session_id, synth_stream_id, "@Manager", synth_steps)
+        await manager.broadcast_to_user(user_id, {
+            "type": "hud_log",
+            "session_id": origin_session_id,
+            "content": "@Manager compiling verified worker reports...",
+        })
+
+        compiled_sections = []
+        for idx, h in enumerate(worker_handles, start=1):
+            res = worker_results.get(h, "No report returned.")
+            compiled_sections.append(f"### Report from {h}\n{res}")
+            await _emit_bot_thinking_step(
+                user_id,
+                origin_session_id,
+                synth_stream_id,
+                {
+                    "id": f"{synth_stream_id}-recv-{idx}",
+                    "label": f"Reviewed report from {h}",
+                    "shortLabel": f"@Manager reviewing {h}'s findings...",
+                    "type": "system",
+                    "status": "success",
+                    "thoughtText": (res[:420] + "...") if len(res) > 420 else res,
+                },
+                synth_steps,
+                sender_agent="@Manager",
+            )
+
+        reports_blob = "\n\n".join(compiled_sections)
+        soul_context = await asyncio.to_thread(recall_user, user_id, "")
+        synth_messages = [
+            {
+                "role": "system",
+                "content": (
+                    f"{get_manager_system_prompt()}\n\n"
+                    f"--- USER SOUL PROFILE MEMORIES ---\n{soul_context}\n\n"
+                    "All assigned worker bots have completed their work and reported back.\n"
+                    "Synthesize one crisp, verified, well-structured final response directly answering the user's request.\n"
+                    "Present clean facts, tables/lists, prices, dates, or caveats clearly. Credit worker contributions succinctly without repeating raw tool noise."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Original User Request:\n{mission['goal']}\n\n"
+                    f"Collected Worker Reports:\n{reports_blob}\n\n"
+                    "Deliver the final verified executive answer now."
+                ),
+            },
+        ]
+
+        await _emit_bot_thinking_step(
+            user_id,
+            origin_session_id,
+            synth_stream_id,
+            {
+                "id": f"{synth_stream_id}-synth",
+                "label": "Synthesizing verified executive report",
+                "shortLabel": "@Manager is preparing final report...",
+                "type": "thought",
+                "status": "pending",
+            },
+            synth_steps,
+            sender_agent="@Manager",
+        )
+
+        async def _on_synth_reasoning(r_text: str):
+            await _emit_bot_thinking_step(
+                user_id,
+                origin_session_id,
+                synth_stream_id,
+                {
+                    "id": f"{synth_stream_id}-synth",
+                    "label": "Synthesizing verified executive report",
+                    "shortLabel": "@Manager is reasoning...",
+                    "type": "thought",
+                    "status": "pending",
+                    "thoughtText": r_text[-1200:] if len(r_text) > 1200 else r_text,
+                },
+                synth_steps,
+                sender_agent="@Manager",
+                complete_prior=False,
+            )
+
+        async def _on_synth_token(delta_t: str):
+            await _emit_bot_stream_delta(user_id, origin_session_id, synth_stream_id, delta_t, "@Manager")
+
+        try:
+            final_text, _ = await _call_kilo_chat(
+                messages=synth_messages,
+                model_key=mission.get("user_selected_model") or "Auto Free",
+                variant=mission.get("user_selected_variant") or "Max",
+                tools=None,
+                user_id=user_id,
+                on_token=_on_synth_token,
+                on_reasoning=_on_synth_reasoning,
+            )
+        except Exception as err:
+            final_text = (
+                f"Mission synthesis encountered an upstream issue ({err}), so here are the collected worker reports:\n\n"
+                f"{reports_blob}"
+            )
+            await _emit_bot_stream_delta(user_id, origin_session_id, synth_stream_id, final_text, "@Manager")
+
+        synth_dur = max(0.3, round(time.monotonic() - synth_start, 2))
+        for s in synth_steps:
+            if s.get("status") == "pending":
+                s["status"] = "success"
+
+        # Clean up temporary bots + free permanent bots + mark @Manager idle & all todos completed
+        await asyncio.to_thread(cleanup_mission_temporary_bots, user_id, mission_id)
+
+        mgr_todos = [dict(t, status="completed") for t in (manager_bot.get("todos") or [])]
+        await asyncio.to_thread(
+            update_user_bot,
+            user_id,
+            manager_bot["id"],
+            {
+                "status": "idle",
+                "current_mission_id": None,
+                "step_count": 0,
+                "todos": mgr_todos,
+            },
+        )
+        synth_row = await asyncio.to_thread(
+            log_message,
+            origin_session_id,
+            "assistant",
+            final_text,
+            "@Manager",
+            synth_steps,
+            synth_dur,
+        )
+        await asyncio.to_thread(
+            update_agent_mission,
+            mission_id,
+            {
+                "status": "completed",
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+
+        # Finalize stream, sync DB state & notify
+        await _emit_bot_stream_done(user_id, origin_session_id, synth_stream_id, synth_dur, synth_steps, "@Manager", final_text, message_id=(synth_row or {}).get("id"))
+        await _broadcast_session_tasks(user_id, origin_session_id, mgr_todos)
+        await _broadcast_session_messages(user_id, origin_session_id)
+        await manager.broadcast_to_user(user_id, {"type": "tool_success", "session_id": origin_session_id})
+        await manager.broadcast_to_user(user_id, {
+            "type": "mission_completed",
+            "mission_id": mission_id,
+            "session_id": origin_session_id,
+        })
+
+        fresh_mgr = await asyncio.to_thread(ensure_manager_bot, user_id)
+        await _increment_unread_if_not_viewing(user_id, fresh_mgr, origin_session_id=origin_session_id)
+
+        if not manager.is_user_online(user_id):
+            await _send_offline_gmail_report(user_id, mission["goal"], final_text)
+
+        await _broadcast_bots_snapshot(user_id)
+        ACTIVE_MISSION_TASKS.pop(mission_id, None)
+
+
+async def _run_worker_agent_loop(
+    user_id: str,
+    mission_id: str,
+    bot_id: str,
+    bot_handle: str,
+    task_instruction: str,
+    user_selected_model: str,
+    user_selected_variant: str,
+    depends_on: list[str] | None = None,
+    dependency_events: dict[str, asyncio.Event] | None = None,
+    worker_done_event: asyncio.Event | None = None,
+    origin_session_id: str | None = None,
+    downstream_handles: list[str] | None = None,
+):
+    """Executes one worker bot asynchronously in background with a strict step limit (<= 18)."""
+    from agent_loop import execute_tool_call_v2
+
+    worker_start = time.monotonic()
+    worker_stream_id = _new_stream_id(f"worker-{bot_handle.lstrip('@')}")
+    worker_steps: list[dict] = []
+
+    try:
+        bot = await asyncio.to_thread(get_user_bot_by_handle, user_id, bot_handle)
+        if not bot:
+            return
+
+        worker_session_id = bot.get("active_session_id")
+        if not worker_session_id:
+            sess = await asyncio.to_thread(create_session, user_id, f"{bot_handle} Task", bot_handle)
+            worker_session_id = sess["id"]
+            await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"active_session_id": worker_session_id})
+
+        await _emit_bot_stream_start(user_id, worker_session_id, worker_stream_id, bot_handle, worker_steps)
+
+        model_choice = (
+            bot.get("assigned_model")
+            if bot.get("lifecycle") == "permanent" and bot.get("assigned_model")
+            else user_selected_model
+        )
+        max_steps = int(bot.get("max_steps") or DEFAULT_MAX_WORKER_STEPS)
+        soul_context = await asyncio.to_thread(recall_user, user_id, "")
+        mcp_info, mcp_tools = await asyncio.to_thread(_build_mcp_context_and_tools, user_id)
+
+        current_todos = bot.get("todos") or []
+        todo_preview = json.dumps(current_todos)
+
+        worker_sys = (
+            f"{get_worker_system_prompt(bot_handle, bot.get('instructions') or '', max_steps=max_steps)}\n\n"
+            f"Current Assigned Todo List: {todo_preview}\n"
+            f"{mcp_info}\n"
+            f"--- USER SOUL PROFILE MEMORIES ---\n{soul_context}\n"
+        )
+
+        messages: list[dict] = [
+            {"role": "system", "content": worker_sys},
+            {"role": "user", "content": task_instruction},
+        ]
+
+        # Wait on upstream teammates if declared via depends_on
+        clean_deps = [normalize_bot_handle(d) for d in (depends_on or []) if normalize_bot_handle(d) != bot_handle]
+        wait_targets = [dependency_events[d].wait() for d in clean_deps if dependency_events and d in dependency_events]
+        if wait_targets:
+            wait_step_id = f"{worker_stream_id}-wait"
+            await _emit_bot_thinking_step(
+                user_id,
+                worker_session_id,
+                worker_stream_id,
+                {
+                    "id": wait_step_id,
+                    "label": f"Waiting for {', '.join(clean_deps)}",
+                    "shortLabel": f"{bot_handle} standing by for {', '.join(clean_deps)}...",
+                    "type": "thought",
+                    "status": "pending",
+                    "thoughtText": f"Waiting for upstream deliverables from {', '.join(clean_deps)} before auditing.",
+                },
+                worker_steps,
+                sender_agent=bot_handle,
+            )
+            if origin_session_id:
+                await manager.broadcast_to_user(user_id, {
+                    "type": "hud_log",
+                    "session_id": origin_session_id,
+                    "content": f"{bot_handle} standing by for {', '.join(clean_deps)}...",
+                })
+            try:
+                await asyncio.wait_for(asyncio.gather(*wait_targets), timeout=420.0)
+            except asyncio.TimeoutError:
+                pass
+
+            m_doc_up = await asyncio.to_thread(get_agent_mission, mission_id)
+            up_results = (m_doc_up or {}).get("worker_results") or {}
+            up_sections = [f"### Report from {d}\n{up_results.get(d, 'No report produced.')}" for d in clean_deps if d in up_results]
+            if up_sections:
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "[UPSTREAM TEAM REPORTS READY — VERIFY, COMPARE, OR BUILD ON THESE]:\n\n"
+                        + "\n\n".join(up_sections)
+                    ),
+                })
+            await _emit_bot_thinking_step(
+                user_id,
+                worker_session_id,
+                worker_stream_id,
+                {
+                    "id": wait_step_id,
+                    "label": f"Received upstream output from {', '.join(clean_deps)}",
+                    "shortLabel": f"{bot_handle} starting verification...",
+                    "type": "system",
+                    "status": "success",
+                    "thoughtText": f"Received completed reports from {', '.join(clean_deps)}.",
+                },
+                worker_steps,
+                sender_agent=bot_handle,
+            )
+
+        all_tools = TOOLS_SCHEMA + WORKER_COORDINATION_TOOLS + mcp_tools
+        tool_context = {
+            "web_search_called": False,
+            "consulted_sources": [],
+            "workspace": {"files": {}, "deleted": []},
+            "_workspace_lock": asyncio.Lock(),
+        }
+
+        final_report = ""
+        streamed_final_in_worker = False
+
+        for step in range(1, max_steps + 1):
+            await asyncio.to_thread(
+                update_user_bot,
+                user_id,
+                bot["id"],
+                {"step_count": step, "status": "working"},
+            )
+            await _broadcast_bots_snapshot(user_id)
+
+            if step == max_steps - 3:
+                messages.append({
+                    "role": "user",
+                    "content": f"[SYSTEM NOTICE: Step {step}/{max_steps}. Wrap up open research now and prepare your final report to @Manager.]",
+                })
+
+            allow_tools = all_tools if step < max_steps else None
+            if step == max_steps:
+                messages.append({
+                    "role": "user",
+                    "content": f"[HARD STEP LIMIT REACHED ({step}/{max_steps}): Do NOT call any more tools. Deliver your exact verified findings and concise conclusion to @Manager right now.]",
+                })
+
+            think_step_id = f"{worker_stream_id}-think-{step}"
+
+            async def _on_worker_reasoning(r_text: str, sid: str = think_step_id, s_num: int = step):
+                await _emit_bot_thinking_step(
+                    user_id,
+                    worker_session_id,
+                    worker_stream_id,
+                    {
+                        "id": sid,
+                        "label": f"Reasoning & Strategy (Step {s_num})",
+                        "shortLabel": f"{bot_handle} is thinking (Step {s_num})...",
+                        "type": "thought",
+                        "status": "pending",
+                        "thoughtText": r_text[-1200:] if len(r_text) > 1200 else r_text,
+                    },
+                    worker_steps,
+                    sender_agent=bot_handle,
+                    complete_prior=False,
+                )
+
+            async def _on_worker_token(delta_t: str):
+                await _emit_bot_stream_delta(user_id, worker_session_id, worker_stream_id, delta_t, bot_handle)
+
+            meta_out: dict = {}
+            text_out, tool_calls = await _call_kilo_chat(
+                messages=messages,
+                model_key=model_choice,
+                variant=user_selected_variant,
+                tools=allow_tools,
+                user_id=user_id,
+                on_token=_on_worker_token if allow_tools is None else None,
+                on_reasoning=_on_worker_reasoning,
+                meta_out=meta_out,
+            )
+
+            if meta_out.get("reasoning"):
+                await _emit_bot_thinking_step(
+                    user_id,
+                    worker_session_id,
+                    worker_stream_id,
+                    {
+                        "id": think_step_id,
+                        "label": f"Reasoning & Strategy (Step {step})",
+                        "type": "thought",
+                        "status": "success",
+                        "thoughtText": meta_out["reasoning"][-1200:],
+                    },
+                    worker_steps,
+                    sender_agent=bot_handle,
+                )
+
+            if not tool_calls or step == max_steps:
+                final_report = text_out or "Completed assigned research steps."
+                if allow_tools is None:
+                    streamed_final_in_worker = True
+                elif final_report:
+                    await _emit_bot_stream_delta(user_id, worker_session_id, worker_stream_id, final_report, bot_handle)
+                    streamed_final_in_worker = True
+                break
+
+            messages.append({
+                "role": "assistant",
+                "content": text_out or None,
+                "tool_calls": tool_calls,
+            })
+
+            tool_results = []
+            for tc in tool_calls:
+                fn = tc["function"]["name"]
+                tc_id = tc["id"]
+                try:
+                    args = json.loads(tc["function"]["arguments"] or "{}")
+                except Exception:
+                    args = {}
+
+                step_obj = _step_from_tool_call(tc_id, fn, args, bot_handle)
+                await _emit_bot_thinking_step(
+                    user_id,
+                    worker_session_id,
+                    worker_stream_id,
+                    step_obj,
+                    worker_steps,
+                    sender_agent=bot_handle,
+                )
+                if origin_session_id:
+                    await manager.broadcast_to_user(user_id, {
+                        "type": "hud_log",
+                        "session_id": origin_session_id,
+                        "content": step_obj.get("shortLabel") or f"{bot_handle}: {step_obj['label']}",
+                    })
+
+                if fn == "update_my_todos":
+                    current_todos = _apply_todo_progress(
+                        current_todos,
+                        new_tasks=args.get("tasks"),
+                        completed_tasks=args.get("completed_tasks"),
+                        current_task=args.get("current_task"),
+                    )
+                    await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"todos": current_todos})
+                    await _broadcast_bots_snapshot(user_id)
+                    out_payload = json.dumps({"status": "success", "todos": current_todos})
+                    done_count = sum(1 for t in current_todos if t.get("status") == "completed")
+                    step_done = {
+                        **step_obj,
+                        "label": f"Checklist updated ({done_count}/{len(current_todos)} completed)",
+                        "status": "success",
+                        "thoughtText": "\n".join(f"- [{t.get('status', 'pending')}] {t.get('text', '')}" for t in current_todos),
+                    }
+                    await _emit_bot_thinking_step(user_id, worker_session_id, worker_stream_id, step_done, worker_steps, sender_agent=bot_handle, complete_prior=False)
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": out_payload,
+                    })
+                elif fn == "message_peer_bot":
+                    mission_doc = await asyncio.to_thread(get_agent_mission, mission_id)
+                    ex_count = int((mission_doc or {}).get("exchange_count") or 0)
+                    max_ex = int((mission_doc or {}).get("max_exchanges") or MAX_INTER_AGENT_EXCHANGES)
+                    if ex_count >= max_ex:
+                        out_str = json.dumps({
+                            "status": "limit_reached",
+                            "error": f"Inter-agent exchange cap ({max_ex} messages) reached. Finalize your findings immediately.",
+                        })
+                        step_done = {**step_obj, "status": "failed"}
+                    else:
+                        await asyncio.to_thread(update_agent_mission, mission_id, {"exchange_count": ex_count + 1})
+                        target_h = normalize_bot_handle(args.get("target_handle") or "@Manager")
+                        peer_msg = str(args.get("message") or "").strip()
+                        peer_bot = await asyncio.to_thread(get_user_bot_by_handle, user_id, target_h)
+                        if peer_bot and peer_bot.get("active_session_id"):
+                            await asyncio.to_thread(
+                                log_message,
+                                peer_bot["active_session_id"],
+                                "assistant",
+                                f"[Message from {bot_handle}]:\n{peer_msg}",
+                                bot_handle,
+                            )
+                            await _broadcast_session_messages(user_id, peer_bot["active_session_id"])
+                        out_str = json.dumps({
+                            "status": "delivered",
+                            "target": target_h,
+                            "exchange_count": ex_count + 1,
+                            "remaining": max_ex - (ex_count + 1),
+                        })
+                        step_done = {**step_obj, "status": "success"}
+                    await _emit_bot_thinking_step(user_id, worker_session_id, worker_stream_id, step_done, worker_steps, sender_agent=bot_handle, complete_prior=False)
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": out_str,
+                    })
+                else:
+                    _, out_str, _ = await execute_tool_call_v2(
+                        tc=tc,
+                        user_id=user_id,
+                        session_id=worker_session_id,
+                        client_websocket=None,
+                        manager_ref=manager,
+                        client_time=datetime.now().isoformat(),
+                        model_key=model_choice,
+                        tool_context=tool_context,
+                    )
+                    step_done = _finalize_step_from_tool_result(step_obj, fn, out_str)
+                    await _emit_bot_thinking_step(user_id, worker_session_id, worker_stream_id, step_done, worker_steps, sender_agent=bot_handle, complete_prior=False)
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": out_str,
+                    })
+
+            messages.extend(tool_results)
+
+        if not final_report:
+            final_report = "Finished assigned steps; see collected workspace findings."
+        if not streamed_final_in_worker:
+            await _emit_bot_stream_delta(user_id, worker_session_id, worker_stream_id, final_report, bot_handle)
+
+        worker_dur = max(0.3, round(time.monotonic() - worker_start, 2))
+        for s in worker_steps:
+            if s.get("status") == "pending":
+                s["status"] = "success"
+
+        done_todos = [dict(t, status="completed") for t in current_todos]
+        await asyncio.to_thread(
+            update_user_bot,
+            user_id,
+            bot["id"],
+            {
+                "status": "idle",
+                "todos": done_todos,
+            },
+        )
+        worker_row = await asyncio.to_thread(
+            log_message,
+            worker_session_id,
+            "assistant",
+            f"**Report to @Manager:**\n{final_report}",
+            bot_handle,
+            worker_steps,
+            worker_dur,
+        )
+        await _emit_bot_stream_done(user_id, worker_session_id, worker_stream_id, worker_dur, worker_steps, bot_handle, f"**Report to @Manager:**\n{final_report}", message_id=(worker_row or {}).get("id"))
+        await _broadcast_session_messages(user_id, worker_session_id)
+
+        # Record result onto agent_missions atomically before unblocking downstream workers
+        lock = _get_synthesis_lock(mission_id)
+        async with lock:
+            m_doc = await asyncio.to_thread(get_agent_mission, mission_id)
+            if m_doc:
+                w_res = dict(m_doc.get("worker_results") or {})
+                w_res[bot_handle] = final_report
+                await asyncio.to_thread(update_agent_mission, mission_id, {"worker_results": w_res})
+
+        # Unblock downstream workers waiting via depends_on immediately
+        if worker_done_event:
+            worker_done_event.set()
+
+        # Visible brief conversational handoff in origin_session_id
+        if origin_session_id and origin_session_id != worker_session_id:
+            try:
+                handoff_stream_id = _new_stream_id(f"done-{bot_handle.lstrip('@')}")
+                h_start = time.monotonic()
+                h_steps = [{
+                    "id": f"{handoff_stream_id}-prep",
+                    "label": f"{bot_handle} reporting completion",
+                    "shortLabel": f"{bot_handle} reporting back...",
+                    "type": "thought",
+                    "status": "success",
+                    "thoughtText": (final_report[:320] + "...") if len(final_report) > 320 else final_report,
+                }]
+                await _emit_bot_stream_start(user_id, origin_session_id, handoff_stream_id, bot_handle, h_steps)
+                ds_hint = (
+                    f"Tag {' '.join(downstream_handles)} and @Manager"
+                    if downstream_handles
+                    else "Tag @Manager"
+                )
+
+                async def _on_h_token(dt: str):
+                    await _emit_bot_stream_delta(user_id, origin_session_id, handoff_stream_id, dt, bot_handle)
+
+                h_text, _ = await _call_kilo_chat(
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                f"You are {bot_handle}. Write ONE brief natural conversational message (1-2 sentences max, no markdown headers) announcing your task is complete and handing your findings over. {ds_hint}."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Findings summary:\n{final_report[:600]}",
+                        },
+                    ],
+                    model_key=model_choice,
+                    variant="Low",
+                    tools=None,
+                    user_id=user_id,
+                    on_token=_on_h_token,
+                )
+                h_dur = max(0.2, round(time.monotonic() - h_start, 2))
+                h_clean = h_text.strip() or f"@Manager — I've wrapped up my part and submitted the full report."
+                h_row = await asyncio.to_thread(
+                    log_message,
+                    origin_session_id,
+                    "assistant",
+                    h_clean,
+                    bot_handle,
+                    h_steps,
+                    h_dur,
+                )
+                await _emit_bot_stream_done(user_id, origin_session_id, handoff_stream_id, h_dur, h_steps, bot_handle, h_clean, message_id=(h_row or {}).get("id"))
+            except Exception as handoff_err:
+                print(f"[-] Worker origin handoff update skipped ({bot_handle}): {handoff_err}")
+
+        fresh_bot = await asyncio.to_thread(get_user_bot_by_handle, user_id, bot_handle)
+        if fresh_bot and fresh_bot.get("lifecycle") == "permanent":
+            await _increment_unread_if_not_viewing(user_id, fresh_bot, worker_session_id)
+
+        await _broadcast_bots_snapshot(user_id)
+        await finalize_mission_synthesis(user_id, mission_id)
+
+    except asyncio.CancelledError:
+        try:
+            bot_row = await asyncio.to_thread(get_user_bot_by_handle, user_id, bot_handle)
+            if bot_row:
+                await asyncio.to_thread(update_user_bot, user_id, bot_row["id"], {"status": "idle", "current_mission_id": None})
+                await _broadcast_bots_snapshot(user_id)
+        except Exception:
+            pass
+    except Exception as exc:
+        print(f"[-] Worker {bot_handle} error: {exc}")
+        try:
+            lock = _get_synthesis_lock(mission_id)
+            async with lock:
+                m_doc = await asyncio.to_thread(get_agent_mission, mission_id)
+                if m_doc:
+                    w_res = dict(m_doc.get("worker_results") or {})
+                    w_res[bot_handle] = f"Worker stopped with error: {str(exc)}"
+                    await asyncio.to_thread(update_agent_mission, mission_id, {"worker_results": w_res})
+            if worker_done_event:
+                worker_done_event.set()
+            await finalize_mission_synthesis(user_id, mission_id)
+        except Exception:
+            pass
+    finally:
+        if worker_done_event:
+            worker_done_event.set()
+
+
+def _is_actionable_manager_request(user_message: str) -> bool:
+    """Distinguishes actionable tasks (requiring delegation) from casual greetings or pure status checks."""
+    clean = (user_message or "").strip()
+    lower = clean.lower()
+    if len(clean) < 10:
+        return False
+    is_status_only = bool(
+        re.search(r"\b(status|busy|idle|free\??|progress|what are (you|the bots) doing|done yet)\b", lower)
+        and not re.search(r"\b(report|flights?|tickets?|deals?|under\s*\d+|build|create|research|compare)\b", lower)
+    )
+    if is_status_only:
+        return False
+    return bool(
+        re.search(
+            r"\b(find|search|report|best|top\s*\d+|cheap|cheapest|deal|deals|flight|flights|ticket|tickets|"
+            r"hotel|price|budget|under\s*[₹$]?\d+|compare|research|analyze|analyse|check\s+latest|build|create|"
+            r"make|write|draft|send|plan|schedule|guide|recommend|summary|summarize|investigate|audit|verify)\b",
+            lower,
+        )
+    )
+
+
+async def run_manager_mission_orchestrator(
+    user_id: str,
+    mission_id: str,
+    origin_session_id: str,
+    user_message: str,
+    model_key: str,
+    variant: str,
+    attachments: list | None = None,
+    client_time: str | None = None,
+    source: str = "bots",
+):
+    """
+    Runs @Manager's strict orchestration choreography in background:
+    1. Evaluates permanent bots & builds compact todo list (NO direct execution tools)
+    2. Hires minimal temporary workers ONLY if needed & queues delegations with optional depends_on
+    3. Streams genuine conversational handoff tagging workers in origin chat
+    4. Wakes each worker to stream real LLM acknowledgment ("On it boss...") before launching async workers
+    """
+    mgr_start = time.monotonic()
+    mgr_stream_id = _new_stream_id("mgr-plan")
+    mgr_steps: list[dict] = []
+
+    try:
+        manager_bot = await asyncio.to_thread(ensure_manager_bot, user_id)
+        all_bots = await asyncio.to_thread(list_user_bots, user_id)
+        permanent_roster = [
+            {
+                "handle": b["handle"],
+                "status": b["status"],
+                "assigned_model": b.get("assigned_model") or "Auto Free",
+                "instructions": b.get("instructions") or "",
+            }
+            for b in all_bots
+            if not b.get("is_system") and b.get("lifecycle") == "permanent"
+        ]
+
+        await _emit_bot_stream_start(user_id, origin_session_id, mgr_stream_id, "@Manager", mgr_steps)
+        roster_summary = (
+            ", ".join(f"{r['handle']} ({r['status']})" for r in permanent_roster)
+            if permanent_roster
+            else "No custom permanent bots configured; temporary specialist bots available if needed."
+        )
+        await _emit_bot_thinking_step(
+            user_id,
+            origin_session_id,
+            mgr_stream_id,
+            {
+                "id": f"{mgr_stream_id}-roster",
+                "label": f"Inspected permanent bots roster ({len(permanent_roster)} permanent)",
+                "shortLabel": "@Manager inspecting permanent bots...",
+                "type": "system",
+                "status": "success",
+                "thoughtText": roster_summary,
+            },
+            mgr_steps,
+            sender_agent="@Manager",
+        )
+
+        active_missions = await asyncio.to_thread(list_active_user_missions, user_id)
+        other_active = [m for m in active_missions if m["id"] != mission_id]
+
+        # Extract any uploaded attachment text snippets cleanly
+        enriched_parts = []
+        for att in (attachments or []):
+            fn = att.get("filename")
+            on = att.get("original_name")
+            if not fn:
+                continue
+            fp = os.path.join("uploads", str(origin_session_id), fn)
+            if not os.path.exists(fp):
+                fp = os.path.join("uploads", fn)
+            if os.path.exists(fp):
+                try:
+                    from rag_parser import extract_text_async
+                    extracted = await extract_text_async(fp, model=model_key)
+                    enriched_parts.append(f"--- ATTACHED FILE: {on} ---\n{extracted}\n---")
+                except Exception:
+                    pass
+        full_user_query = "\n\n".join(enriched_parts + [user_message]) if enriched_parts else user_message
+
+        history = await asyncio.to_thread(get_session_messages, origin_session_id)
+        soul_context = await asyncio.to_thread(recall_user, user_id, "")
+        mcp_info, _ = await asyncio.to_thread(_build_mcp_context_and_tools, user_id)
+        now_str = client_time or datetime.now().strftime("%A, %B %d, %Y, %I:%M:%S %p")
+
+        roster_json = json.dumps(permanent_roster, indent=2) if permanent_roster else "[]"
+        active_str = json.dumps([
+            {"goal": m["goal"], "workers": m.get("worker_handles"), "status": m["status"]}
+            for m in other_active
+        ])
+
+        system_prompt = (
+            f"{get_manager_system_prompt()}\n\n"
+            f"--- MANDATORY PERMANENT BOTS EVALUATION ---\n"
+            f"Existing Permanent Bots Created by User:\n{roster_json}\n"
+            f"STRICT RULE: Inspect every permanent bot above BEFORE calling hire_temporary_bot.\n"
+            f"- Delegate to matching idle permanent bots via 'delegate_task'.\n"
+            f"- Hire minimal temporary bots (1-3 single-word handles like 'Researcher', 'Verifier') ONLY when no matching permanent bot exists.\n"
+            f"- Use 'depends_on' when one bot should wait to verify/compare another's output (e.g. '@Verifier' with depends_on=['@Researcher']).\n"
+            f"- For status updates, call 'inspect_bots_status'. For actionable tasks, ALWAYS delegate—never do legwork or invent fares/prices yourself.\n\n"
+            f"Currently Other Active Missions: {active_str}\n"
+            f"Local Time: {now_str}\n"
+            f"Available Worker Capabilities (workers can use web search, file creation, and connected MCPs):\n{mcp_info}\n"
+            f"--- USER SOUL PROFILE MEMORIES ---\n{soul_context}\n"
+        )
+
+        # Exclude the user message just inserted if it's already trailing
+        formatted_hist = sanitize_history_roles(history[:-1] if history and history[-1].get("role") == "user" else history, responding_agent="@Manager")
+        messages: list[dict] = [{"role": "system", "content": system_prompt}]
+        messages.extend(formatted_hist[-14:])
+        messages.append({"role": "user", "content": full_user_query})
+
+        # STRICT BOUNDARY: @Manager receives ONLY orchestration tools — zero direct search/code/MCP tools
+        mgr_tools = MANAGER_ONLY_TOOLS
+        pending_delegations: list[dict] = []
+        delegated_handles: list[str] = []
+        manager_todos: list[dict] = []
+        used_inspect_status = False
+        delegation_enforced = False
+
+        await asyncio.to_thread(
+            update_user_bot,
+            user_id,
+            manager_bot["id"],
+            {"status": "working", "current_mission_id": mission_id, "step_count": 1},
+        )
+        await _broadcast_bots_snapshot(user_id)
+
+        final_mgr_reply = ""
+        for loop_idx in range(1, 9):
+            await asyncio.to_thread(update_user_bot, user_id, manager_bot["id"], {"step_count": loop_idx})
+            think_step_id = f"{mgr_stream_id}-think-{loop_idx}"
+
+            async def _on_mgr_reasoning(r_text: str, sid: str = think_step_id, l_idx: int = loop_idx):
+                await _emit_bot_thinking_step(
+                    user_id,
+                    origin_session_id,
+                    mgr_stream_id,
+                    {
+                        "id": sid,
+                        "label": f"Planning & Coordination (Round {l_idx})",
+                        "shortLabel": "@Manager is planning delegation...",
+                        "type": "thought",
+                        "status": "pending",
+                        "thoughtText": r_text[-1200:] if len(r_text) > 1200 else r_text,
+                    },
+                    mgr_steps,
+                    sender_agent="@Manager",
+                    complete_prior=False,
+                )
+
+            meta_out: dict = {}
+            text_out, tool_calls = await _call_kilo_chat(
+                messages=messages,
+                model_key=model_key,
+                variant=variant,
+                tools=mgr_tools,
+                user_id=user_id,
+                on_reasoning=_on_mgr_reasoning,
+                meta_out=meta_out,
+            )
+
+            if meta_out.get("reasoning"):
+                await _emit_bot_thinking_step(
+                    user_id,
+                    origin_session_id,
+                    mgr_stream_id,
+                    {
+                        "id": think_step_id,
+                        "label": f"Planning & Coordination (Round {loop_idx})",
+                        "type": "thought",
+                        "status": "success",
+                        "thoughtText": meta_out["reasoning"][-1200:],
+                    },
+                    mgr_steps,
+                    sender_agent="@Manager",
+                )
+
+            if not tool_calls:
+                if (
+                    not pending_delegations
+                    and not used_inspect_status
+                    and not delegation_enforced
+                    and _is_actionable_manager_request(user_message)
+                ):
+                    delegation_enforced = True
+                    await _emit_bot_thinking_step(
+                        user_id,
+                        origin_session_id,
+                        mgr_stream_id,
+                        {
+                            "id": f"{mgr_stream_id}-enforce",
+                            "label": "Enforcing team delegation protocol",
+                            "shortLabel": "@Manager assigning specialist bots...",
+                            "type": "thought",
+                            "status": "pending",
+                            "thoughtText": "Actionable request requires worker delegation instead of guessing from memory.",
+                        },
+                        mgr_steps,
+                        sender_agent="@Manager",
+                    )
+                    messages.append({"role": "assistant", "content": text_out or "(attempted direct answer)"})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "[ORCHESTRATION ENFORCEMENT]: You are @Manager and have NO web search or execution tools. "
+                            "You MUST NOT answer this actionable request directly from memory or state unverified prices/facts. "
+                            "Call 'update_bot_todos', evaluate permanent bots or hire 1-3 minimal temporary specialist bots via 'hire_temporary_bot', "
+                            "and assign their tasks right now using 'delegate_task'."
+                        ),
+                    })
+                    continue
+
+                final_mgr_reply = text_out.strip()
+                break
+
+            messages.append({"role": "assistant", "content": text_out or None, "tool_calls": tool_calls})
+            tool_results = []
+
+            for tc in tool_calls:
+                fn = tc["function"]["name"]
+                tc_id = tc["id"]
+                try:
+                    args = json.loads(tc["function"]["arguments"] or "{}")
+                except Exception:
+                    args = {}
+
+                if fn == "hire_temporary_bot":
+                    existing_all = await asyncio.to_thread(list_user_bots, user_id)
+                    active_workers = [b for b in existing_all if b.get("status") == "working" and not b.get("is_system")]
+                    if len(active_workers) >= MAX_CONCURRENT_MISSION_WORKERS:
+                        tool_results.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": json.dumps({"status": "error", "error": f"Worker concurrency cap ({MAX_CONCURRENT_MISSION_WORKERS}) reached. Reuse or wait for active workers."}),
+                        })
+                        continue
+
+                    raw_h = args.get("name") or "Worker"
+                    short_core = (raw_h.strip().lstrip("@").split() or ["Worker"])[0]
+                    inst = str(args.get("instructions") or "Execute assigned subtask cleanly.")
+                    handle = normalize_bot_handle(short_core)
+
+                    existing_match = await asyncio.to_thread(get_user_bot_by_handle, user_id, handle)
+                    if existing_match:
+                        handle = normalize_bot_handle(f"{short_core}{len(existing_all) + 1}")
+
+                    sess = await asyncio.to_thread(create_session, user_id, f"{handle} Workspace", handle)
+                    new_bot = await asyncio.to_thread(
+                        create_user_bot,
+                        user_id,
+                        handle,
+                        inst,
+                        lifecycle="temporary",
+                        assigned_model=None,
+                        current_mission_id=mission_id,
+                        active_session_id=sess["id"],
+                        max_steps=DEFAULT_MAX_WORKER_STEPS,
+                        status="idle",
+                    )
+                    await _emit_bot_thinking_step(
+                        user_id,
+                        origin_session_id,
+                        mgr_stream_id,
+                        {
+                            "id": f"{mgr_stream_id}-hire-{new_bot['handle']}",
+                            "label": f"Hired temporary bot {new_bot['handle']}",
+                            "shortLabel": f"@Manager hired {new_bot['handle']}...",
+                            "type": "system",
+                            "status": "success",
+                            "thoughtText": inst,
+                        },
+                        mgr_steps,
+                        sender_agent="@Manager",
+                    )
+                    await _broadcast_bots_snapshot(user_id)
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": json.dumps({"status": "hired", "handle": new_bot["handle"], "lifecycle": "temporary"}),
+                    })
+
+                elif fn == "delegate_task":
+                    target_h = normalize_bot_handle(args.get("bot_handle") or "")
+                    task_inst = str(args.get("task_instruction") or "").strip()
+                    todo_strs = [str(x) for x in (args.get("todo_items") or []) if str(x).strip()] or ["Analyze task requirements", "Compile verified findings for @Manager"]
+                    deps_raw = [normalize_bot_handle(d) for d in (args.get("depends_on") or []) if str(d).strip()]
+
+                    m_doc = await asyncio.to_thread(get_agent_mission, mission_id)
+                    ex_count = int((m_doc or {}).get("exchange_count") or 0)
+                    max_ex = int((m_doc or {}).get("max_exchanges") or MAX_INTER_AGENT_EXCHANGES)
+                    if ex_count + len(pending_delegations) >= max_ex:
+                        tool_results.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": json.dumps({"status": "limit_reached", "error": "20-exchange limit reached."}),
+                        })
+                        continue
+
+                    target_bot = await asyncio.to_thread(get_user_bot_by_handle, user_id, target_h)
+                    if not target_bot:
+                        tool_results.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": json.dumps({"status": "error", "error": f"Bot {target_h} does not exist."}),
+                        })
+                        continue
+                    if target_bot.get("status") == "working":
+                        tool_results.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": json.dumps({"status": "busy", "error": f"{target_h} is already working on another task."}),
+                        })
+                        continue
+                    if target_bot["handle"] in delegated_handles:
+                        tool_results.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": json.dumps({"status": "already_queued", "worker": target_bot["handle"]}),
+                        })
+                        continue
+
+                    worker_todos = _build_todo_list(todo_strs, active_idx=1)
+                    delegated_handles.append(target_bot["handle"])
+                    pending_delegations.append({
+                        "bot": target_bot,
+                        "handle": target_bot["handle"],
+                        "task_instruction": task_inst,
+                        "todos": worker_todos,
+                        "depends_on": [d for d in deps_raw if d != target_bot["handle"]],
+                    })
+
+                    dep_note = f" (after {', '.join(deps_raw)})" if deps_raw else ""
+                    await _emit_bot_thinking_step(
+                        user_id,
+                        origin_session_id,
+                        mgr_stream_id,
+                        {
+                            "id": f"{mgr_stream_id}-del-{target_bot['handle']}",
+                            "label": f"Planned assignment for {target_bot['handle']}{dep_note}",
+                            "shortLabel": f"@Manager assigning {target_bot['handle']}...",
+                            "type": "tool",
+                            "status": "success",
+                            "thoughtText": f"Task: {task_inst}\nChecklist:\n" + "\n".join(f"- {s}" for s in todo_strs),
+                        },
+                        mgr_steps,
+                        sender_agent="@Manager",
+                    )
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": json.dumps({
+                            "status": "queued_for_handoff",
+                            "worker": target_bot["handle"],
+                            "depends_on": deps_raw,
+                        }),
+                    })
+
+                elif fn == "update_bot_todos":
+                    manager_todos = _apply_todo_progress(
+                        manager_todos,
+                        new_tasks=args.get("tasks"),
+                        completed_tasks=args.get("completed_tasks"),
+                        current_task=args.get("current_task"),
+                    )
+                    await asyncio.to_thread(update_user_bot, user_id, manager_bot["id"], {"todos": manager_todos})
+                    await _broadcast_bots_snapshot(user_id)
+                    await _broadcast_session_tasks(user_id, origin_session_id, manager_todos)
+                    await _emit_bot_thinking_step(
+                        user_id,
+                        origin_session_id,
+                        mgr_stream_id,
+                        {
+                            "id": f"{mgr_stream_id}-todos",
+                            "label": f"Created mission todo list ({len(manager_todos)} steps)",
+                            "shortLabel": "@Manager updating mission todos...",
+                            "type": "tool",
+                            "status": "success",
+                            "thoughtText": "\n".join(f"- [{t.get('status', 'pending')}] {t.get('text', '')}" for t in manager_todos),
+                        },
+                        mgr_steps,
+                        sender_agent="@Manager",
+                    )
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": json.dumps({"status": "success", "todos": manager_todos}),
+                    })
+
+                elif fn == "inspect_bots_status":
+                    used_inspect_status = True
+                    snapshot = await asyncio.to_thread(inspect_swarm_snapshot, user_id)
+                    await _emit_bot_thinking_step(
+                        user_id,
+                        origin_session_id,
+                        mgr_stream_id,
+                        {
+                            "id": f"{mgr_stream_id}-inspect",
+                            "label": f"Inspected swarm status ({len(snapshot.get('bots', []))} bots)",
+                            "shortLabel": "@Manager checking bot statuses...",
+                            "type": "system",
+                            "status": "success",
+                            "thoughtText": "\n".join(
+                                f"- {b['handle']}: {b['status']} ({b.get('step_count', 0)}/{b.get('max_steps', 18)})"
+                                for b in snapshot.get("bots", [])
+                            ),
+                        },
+                        mgr_steps,
+                        sender_agent="@Manager",
+                    )
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": json.dumps(snapshot),
+                    })
+                else:
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": json.dumps({"status": "denied", "error": f"@Manager cannot run {fn} directly. Delegate to specialist worker bots."}),
+                    })
+
+            messages.extend(tool_results)
+
+        if pending_delegations:
+            # Stage A: Stream @Manager's authentic conversational team handoff tagging each @Handle
+            async def _on_handoff_token(delta_t: str):
+                await _emit_bot_stream_delta(user_id, origin_session_id, mgr_stream_id, delta_t, "@Manager")
+
+            has_complete_handoff = bool(
+                final_mgr_reply
+                and all(h.lower() in final_mgr_reply.lower() for h in delegated_handles)
+            )
+            if has_complete_handoff:
+                handoff_text = final_mgr_reply
+                await _emit_bot_stream_delta(user_id, origin_session_id, mgr_stream_id, handoff_text, "@Manager")
+            else:
+                assignments_desc = "\n".join(
+                    f"- {d['handle']}: {d['task_instruction']}"
+                    + (f" (waits for {', '.join(d['depends_on'])})" if d["depends_on"] else "")
+                    for d in pending_delegations
+                )
+                handoff_text, _ = await _call_kilo_chat(
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                f"{get_manager_system_prompt()}\n\n"
+                                "Write ONE crisp, natural team message directly instructing your assigned worker bots in front of the user. "
+                                "Mention EVERY bot using its exact @Handle and clearly state each bot's duty (2 to 4 sentences total, conversational executive tone, no bullet boilerplate)."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": f"User Goal: {user_message}\n\nAssigned Workers:\n{assignments_desc}\n\nWrite the live handoff message tagging all workers now.",
+                        },
+                    ],
+                    model_key=model_key,
+                    variant="Low",
+                    tools=None,
+                    user_id=user_id,
+                    on_token=_on_handoff_token,
+                )
+                handoff_text = (handoff_text or "").strip() or (
+                    "Team, moving ahead on this now — "
+                    + " ".join(f"{d['handle']} handle: {d['task_instruction'][:100]}." for d in pending_delegations)
+                )
+
+            mgr_dur = max(0.3, round(time.monotonic() - mgr_start, 2))
+            for s in mgr_steps:
+                if s.get("status") == "pending":
+                    s["status"] = "success"
+
+            handoff_row = await asyncio.to_thread(
+                log_message,
+                origin_session_id,
+                "assistant",
+                handoff_text,
+                "@Manager",
+                mgr_steps,
+                mgr_dur,
+            )
+            await _emit_bot_stream_done(user_id, origin_session_id, mgr_stream_id, mgr_dur, mgr_steps, "@Manager", handoff_text, message_id=(handoff_row or {}).get("id"))
+
+            await asyncio.to_thread(
+                update_agent_mission,
+                mission_id,
+                {
+                    "status": "running",
+                    "worker_handles": delegated_handles,
+                    "exchange_count": len(delegated_handles),
+                },
+            )
+
+            # Build dependency coordination map
+            worker_done_events: dict[str, asyncio.Event] = {d["handle"]: asyncio.Event() for d in pending_delegations}
+            downstream_map: dict[str, list[str]] = {}
+            for d in pending_delegations:
+                for dep in d["depends_on"]:
+                    downstream_map.setdefault(dep, []).append(d["handle"])
+
+            # Stage B: Wake each mentioned worker -> stream REAL LLM acknowledgment -> start async execution
+            for d in pending_delegations:
+                w_bot = d["bot"]
+                w_handle = d["handle"]
+                w_inst = d["task_instruction"]
+                w_todos = d["todos"]
+                w_deps = d["depends_on"]
+
+                await asyncio.to_thread(
+                    update_user_bot,
+                    user_id,
+                    w_bot["id"],
+                    {
+                        "status": "working",
+                        "current_mission_id": mission_id,
+                        "step_count": 0,
+                        "todos": w_todos,
+                    },
+                )
+                w_sid = w_bot.get("active_session_id")
+                if not w_sid:
+                    new_w_sess = await asyncio.to_thread(create_session, user_id, f"{w_handle} Workspace", w_handle)
+                    w_sid = new_w_sess["id"]
+                    await asyncio.to_thread(update_user_bot, user_id, w_bot["id"], {"active_session_id": w_sid})
+
+                await asyncio.to_thread(
+                    log_message,
+                    w_sid,
+                    "user",
+                    f"[Task Delegated by @Manager]\n{w_inst}",
+                )
+                await _broadcast_bots_snapshot(user_id)
+
+                ack_stream_id = _new_stream_id(f"ack-{w_handle.lstrip('@')}")
+                ack_start = time.monotonic()
+                ack_steps: list[dict] = [{
+                    "id": f"{ack_stream_id}-read",
+                    "label": f"Accepted @Manager task ({len(w_todos)} todo items)",
+                    "shortLabel": f"{w_handle} is responding...",
+                    "type": "thought",
+                    "status": "pending",
+                    "thoughtText": w_inst,
+                }]
+                await _emit_bot_stream_start(user_id, origin_session_id, ack_stream_id, w_handle, ack_steps)
+
+                async def _on_ack_token(dt: str, sid: str = ack_stream_id, h: str = w_handle):
+                    await _emit_bot_stream_delta(user_id, origin_session_id, sid, dt, h)
+
+                dep_phrase = (
+                    f"You depend on {', '.join(w_deps)} first, so let @Manager know you are standing by to audit/process right after they finish."
+                    if w_deps
+                    else "Let @Manager know you're starting live right now."
+                )
+                ack_model = (
+                    w_bot.get("assigned_model")
+                    if w_bot.get("lifecycle") == "permanent" and w_bot.get("assigned_model")
+                    else model_key
+                )
+                try:
+                    ack_text, _ = await _call_kilo_chat(
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": (
+                                    f"You are {w_handle}. Role: {w_bot.get('instructions') or 'Specialist bot'}.\n"
+                                    f"@Manager just tagged you in chat:\n\"{handoff_text}\"\n"
+                                    f"{dep_phrase} Reply in ONE crisp, natural conversational sentence (like 'On it boss — pulling live options now.' or 'Got it, standing by to verify once the initial report is in.'). Do NOT perform the task or state any facts/numbers yet."
+                                ),
+                            },
+                            {"role": "user", "content": w_inst},
+                        ],
+                        model_key=ack_model,
+                        variant="Low",
+                        tools=None,
+                        user_id=user_id,
+                        on_token=_on_ack_token,
+                    )
+                    ack_text = ack_text.strip() or f"On it, @Manager — starting on my {len(w_todos)}-step checklist now."
+                except Exception:
+                    ack_text = f"On it, @Manager — tackling my {len(w_todos)}-step plan right now."
+                    await _emit_bot_stream_delta(user_id, origin_session_id, ack_stream_id, ack_text, w_handle)
+
+                ack_dur = max(0.2, round(time.monotonic() - ack_start, 2))
+                ack_steps[0]["status"] = "success"
+                ack_row = await asyncio.to_thread(
+                    log_message,
+                    origin_session_id,
+                    "assistant",
+                    ack_text,
+                    w_handle,
+                    ack_steps,
+                    ack_dur,
+                )
+                await asyncio.to_thread(
+                    log_message,
+                    w_sid,
+                    "assistant",
+                    ack_text,
+                    w_handle,
+                    ack_steps,
+                    ack_dur,
+                )
+                await _emit_bot_stream_done(user_id, origin_session_id, ack_stream_id, ack_dur, ack_steps, w_handle, ack_text, message_id=(ack_row or {}).get("id"))
+
+                worker_task = asyncio.create_task(
+                    _run_worker_agent_loop(
+                        user_id=user_id,
+                        mission_id=mission_id,
+                        bot_id=w_bot["id"],
+                        bot_handle=w_handle,
+                        task_instruction=w_inst,
+                        user_selected_model=model_key,
+                        user_selected_variant=variant,
+                        depends_on=w_deps,
+                        dependency_events=worker_done_events,
+                        worker_done_event=worker_done_events[w_handle],
+                        origin_session_id=origin_session_id,
+                        downstream_handles=downstream_map.get(w_handle),
+                    )
+                )
+                ACTIVE_MISSION_TASKS.setdefault(mission_id, []).append(worker_task)
+
+            await manager.broadcast_to_user(user_id, {
+                "type": "mission_dispatched",
+                "mission_id": mission_id,
+                "session_id": origin_session_id,
+                "workers": delegated_handles,
+            })
+            await manager.broadcast_to_user(user_id, {
+                "type": "hud_log",
+                "session_id": origin_session_id,
+                "content": f"{', '.join(delegated_handles)} actively executing...",
+            })
+            await finalize_mission_synthesis(user_id, mission_id)
+        else:
+            # Direct non-delegated reply (e.g. status check, greeting, or quick response)
+            reply_content = final_mgr_reply or "Ready, sir."
+            await _emit_bot_stream_delta(user_id, origin_session_id, mgr_stream_id, reply_content, "@Manager")
+            mgr_dur = max(0.3, round(time.monotonic() - mgr_start, 2))
+            for s in mgr_steps:
+                if s.get("status") == "pending":
+                    s["status"] = "success"
+
+            mgr_todos_done = [dict(t, status="completed") for t in manager_todos]
+            await asyncio.to_thread(
+                update_user_bot,
+                user_id,
+                manager_bot["id"],
+                {
+                    "status": "idle",
+                    "current_mission_id": None,
+                    "step_count": 0,
+                    "todos": mgr_todos_done if mgr_todos_done else manager_bot.get("todos") or [],
+                },
+            )
+            direct_mgr_row = await asyncio.to_thread(
+                log_message,
+                origin_session_id,
+                "assistant",
+                reply_content,
+                "@Manager",
+                mgr_steps,
+                mgr_dur,
+            )
+            await asyncio.to_thread(
+                update_agent_mission,
+                mission_id,
+                {"status": "completed", "completed_at": datetime.now(timezone.utc).isoformat()},
+            )
+            await _emit_bot_stream_done(user_id, origin_session_id, mgr_stream_id, mgr_dur, mgr_steps, "@Manager", reply_content, message_id=(direct_mgr_row or {}).get("id"))
+            if mgr_todos_done:
+                await _broadcast_session_tasks(user_id, origin_session_id, mgr_todos_done)
+            await _broadcast_session_messages(user_id, origin_session_id)
+            await manager.broadcast_to_user(user_id, {"type": "tool_success", "session_id": origin_session_id})
+            await manager.broadcast_to_user(user_id, {"type": "mission_completed", "mission_id": mission_id, "session_id": origin_session_id})
+            fresh_mgr = await asyncio.to_thread(ensure_manager_bot, user_id)
+            await _increment_unread_if_not_viewing(user_id, fresh_mgr, origin_session_id=origin_session_id)
+            await _broadcast_bots_snapshot(user_id)
+
+    except asyncio.CancelledError:
+        await asyncio.to_thread(cleanup_mission_temporary_bots, user_id, mission_id)
+        mgr = await asyncio.to_thread(ensure_manager_bot, user_id)
+        await asyncio.to_thread(update_user_bot, user_id, mgr["id"], {"status": "idle", "current_mission_id": None, "step_count": 0})
+        await asyncio.to_thread(update_agent_mission, mission_id, {"status": "failed"})
+        await _broadcast_bots_snapshot(user_id)
+    except Exception as exc:
+        print(f"[-] @Manager mission orchestrator error: {exc}")
+        try:
+            await asyncio.to_thread(cleanup_mission_temporary_bots, user_id, mission_id)
+            mgr = await asyncio.to_thread(ensure_manager_bot, user_id)
+            await asyncio.to_thread(update_user_bot, user_id, mgr["id"], {"status": "idle", "current_mission_id": None, "step_count": 0})
+            await asyncio.to_thread(log_message, origin_session_id, "assistant", f"@Manager encountered an error: {str(exc)}", "@Manager")
+            await asyncio.to_thread(update_agent_mission, mission_id, {"status": "failed"})
+            await _broadcast_session_messages(user_id, origin_session_id)
+            await manager.broadcast_to_user(user_id, {"type": "tool_failed", "session_id": origin_session_id})
+            await _broadcast_bots_snapshot(user_id)
+        except Exception:
+            pass
+
+
+async def run_direct_bot_reply(
+    user_id: str,
+    bot_id: str,
+    user_message: str,
+    model_override: str | None = None,
+    variant: str = "Max",
+    attachments: list | None = None,
+):
+    """Handles a direct conversation turn with an idle permanent custom bot."""
+    from database import get_user_bot
+    from agent_loop import execute_tool_call_v2
+
+    bot = await asyncio.to_thread(get_user_bot, user_id, bot_id)
+    bot_handle = bot["handle"]
+    worker_session_id = bot.get("active_session_id")
+    if not worker_session_id:
+        sess = await asyncio.to_thread(create_session, user_id, f"{bot_handle} Direct Chat", bot_handle)
+        worker_session_id = sess["id"]
+        await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"active_session_id": worker_session_id})
+
+    await asyncio.to_thread(log_message, worker_session_id, "user", user_message)
+    await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"status": "working", "step_count": 0, "unread_count": 0})
+    await _broadcast_session_messages(user_id, worker_session_id)
+    await _broadcast_bots_snapshot(user_id)
+
+    max_steps = int(bot.get("max_steps") or DEFAULT_MAX_WORKER_STEPS)
+    chosen_model = bot.get("assigned_model") or model_override or "Auto Free"
+    history = await asyncio.to_thread(get_session_messages, worker_session_id)
+    soul_context = await asyncio.to_thread(recall_user, user_id, "")
+    mcp_info, mcp_tools = await asyncio.to_thread(_build_mcp_context_and_tools, user_id)
+
+    sys_prompt = (
+        f"{get_worker_system_prompt(bot_handle, bot.get('instructions') or '', max_steps=max_steps)}\n"
+        "You are currently speaking directly with the user in your VoxBots room. Follow their instructions faithfully.\n"
+        f"{mcp_info}\n--- USER SOUL PROFILE MEMORIES ---\n{soul_context}\n"
+    )
+
+    formatted_hist = sanitize_history_roles(history[:-1] if history and history[-1].get("role") == "user" else history)
+    messages: list[dict] = [{"role": "system", "content": sys_prompt}]
+    messages.extend(formatted_hist[-14:])
+    messages.append({"role": "user", "content": user_message})
+
+    all_tools = TOOLS_SCHEMA + [WORKER_COORDINATION_TOOLS[0]] + mcp_tools
+    current_todos = bot.get("todos") or []
+    tool_context = {
+        "web_search_called": False,
+        "consulted_sources": [],
+        "workspace": {"files": {}, "deleted": []},
+        "_workspace_lock": asyncio.Lock(),
+    }
+
+    direct_start = time.monotonic()
+    direct_stream_id = _new_stream_id(f"direct-{bot_handle.lstrip('@')}")
+    direct_steps: list[dict] = []
+    await _emit_bot_stream_start(user_id, worker_session_id, direct_stream_id, bot_handle, direct_steps)
+
+    final_reply = ""
+    streamed_direct = False
+    try:
+        for step in range(1, max_steps + 1):
+            await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"step_count": step})
+            await _broadcast_bots_snapshot(user_id)
+            allow_tools = all_tools if step < max_steps else None
+            if step == max_steps:
+                messages.append({"role": "user", "content": "[HARD STEP LIMIT REACHED: Finish immediately with a clear answer without calling more tools.]"})
+
+            d_think_id = f"{direct_stream_id}-think-{step}"
+
+            async def _on_d_reasoning(r_t: str, sid: str = d_think_id, s_num: int = step):
+                await _emit_bot_thinking_step(
+                    user_id,
+                    worker_session_id,
+                    direct_stream_id,
+                    {
+                        "id": sid,
+                        "label": f"Thinking & Analysis (Step {s_num})",
+                        "shortLabel": f"{bot_handle} is thinking...",
+                        "type": "thought",
+                        "status": "pending",
+                        "thoughtText": r_t[-1200:],
+                    },
+                    direct_steps,
+                    sender_agent=bot_handle,
+                    complete_prior=False,
+                )
+
+            async def _on_d_token(dt: str):
+                await _emit_bot_stream_delta(user_id, worker_session_id, direct_stream_id, dt, bot_handle)
+
+            d_meta: dict = {}
+            text_out, tool_calls = await _call_kilo_chat(
+                messages=messages,
+                model_key=chosen_model,
+                variant=variant,
+                tools=allow_tools,
+                user_id=user_id,
+                on_token=_on_d_token if allow_tools is None else None,
+                on_reasoning=_on_d_reasoning,
+                meta_out=d_meta,
+            )
+            if d_meta.get("reasoning"):
+                await _emit_bot_thinking_step(
+                    user_id,
+                    worker_session_id,
+                    direct_stream_id,
+                    {
+                        "id": d_think_id,
+                        "label": f"Thinking & Analysis (Step {step})",
+                        "type": "thought",
+                        "status": "success",
+                        "thoughtText": d_meta["reasoning"][-1200:],
+                    },
+                    direct_steps,
+                    sender_agent=bot_handle,
+                )
+            if not tool_calls or step == max_steps:
+                final_reply = text_out.strip()
+                if allow_tools is None:
+                    streamed_direct = True
+                elif final_reply:
+                    await _emit_bot_stream_delta(user_id, worker_session_id, direct_stream_id, final_reply, bot_handle)
+                    streamed_direct = True
+                break
+
+            messages.append({"role": "assistant", "content": text_out or None, "tool_calls": tool_calls})
+            tool_results = []
+            for tc in tool_calls:
+                fn = tc["function"]["name"]
+                tc_id = tc["id"]
+                try:
+                    args = json.loads(tc["function"]["arguments"] or "{}")
+                except Exception:
+                    args = {}
+                step_obj = _step_from_tool_call(tc_id, fn, args, bot_handle)
+                await _emit_bot_thinking_step(user_id, worker_session_id, direct_stream_id, step_obj, direct_steps, sender_agent=bot_handle)
+                if fn == "update_my_todos":
+                    current_todos = _apply_todo_progress(
+                        current_todos,
+                        new_tasks=args.get("tasks"),
+                        completed_tasks=args.get("completed_tasks"),
+                        current_task=args.get("current_task"),
+                    )
+                    await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"todos": current_todos})
+                    await _broadcast_bots_snapshot(user_id)
+                    step_done = {**step_obj, "status": "success"}
+                    await _emit_bot_thinking_step(user_id, worker_session_id, direct_stream_id, step_done, direct_steps, sender_agent=bot_handle, complete_prior=False)
+                    tool_results.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"status": "success"})})
+                else:
+                    _, out_str, _ = await execute_tool_call_v2(
+                        tc=tc,
+                        user_id=user_id,
+                        session_id=worker_session_id,
+                        client_websocket=None,
+                        manager_ref=manager,
+                        client_time=datetime.now().isoformat(),
+                        model_key=chosen_model,
+                        tool_context=tool_context,
+                    )
+                    step_done = _finalize_step_from_tool_result(step_obj, fn, out_str)
+                    await _emit_bot_thinking_step(user_id, worker_session_id, direct_stream_id, step_done, direct_steps, sender_agent=bot_handle, complete_prior=False)
+                    tool_results.append({"role": "tool", "tool_call_id": tc_id, "content": out_str})
+            messages.extend(tool_results)
+    except Exception as exc:
+        final_reply = f"Unable to complete response cleanly: {str(exc)}"
+
+    direct_dur = max(0.3, round(time.monotonic() - direct_start, 2))
+    for s in direct_steps:
+        if s.get("status") == "pending":
+            s["status"] = "success"
+    if not streamed_direct and final_reply:
+        await _emit_bot_stream_delta(user_id, worker_session_id, direct_stream_id, final_reply, bot_handle)
+
+    done_todos = [dict(t, status="completed") for t in current_todos] if current_todos else []
+    await asyncio.to_thread(
+        update_user_bot,
+        user_id,
+        bot["id"],
+        {"status": "idle", "step_count": 0, "todos": done_todos},
+    )
+    direct_row = await asyncio.to_thread(
+        log_message,
+        worker_session_id,
+        "assistant",
+        final_reply or "Done.",
+        bot_handle,
+        direct_steps,
+        direct_dur,
+    )
+    await _emit_bot_stream_done(user_id, worker_session_id, direct_stream_id, direct_dur, direct_steps, bot_handle, final_reply or "Done.", message_id=(direct_row or {}).get("id"))
+    await _broadcast_session_messages(user_id, worker_session_id)
+    fresh_bot = await asyncio.to_thread(get_user_bot, user_id, bot["id"])
+    await _increment_unread_if_not_viewing(user_id, fresh_bot, worker_session_id)
+    await _broadcast_bots_snapshot(user_id)
+
+
+def inspect_swarm_snapshot(user_id: str) -> dict:
+    """Synchronously builds live state overview of all bots & active missions for @Manager / VoxKage."""
+    bots = list_user_bots(user_id)
+    missions = list_active_user_missions(user_id)
+    bot_summaries = []
+    for b in bots:
+        latest_msg = None
+        if b.get("active_session_id"):
+            try:
+                msgs = get_session_messages(b["active_session_id"])
+                if msgs:
+                    last = msgs[-1]
+                    latest_msg = (last.get("content") or "")[:220]
+            except Exception:
+                pass
+        bot_summaries.append({
+            "handle": b["handle"],
+            "lifecycle": b["lifecycle"],
+            "status": b["status"],
+            "step_count": b.get("step_count", 0),
+            "max_steps": b.get("max_steps", 18),
+            "assigned_model": b.get("assigned_model") or "User Active Model",
+            "todos": b.get("todos") or [],
+            "latest_log": latest_msg,
+        })
+    return {
+        "active_missions": [
+            {
+                "id": m["id"],
+                "goal": m["goal"],
+                "status": m["status"],
+                "workers": m.get("worker_handles") or [],
+                "exchange_count": m.get("exchange_count", 0),
+                "max_exchanges": m.get("max_exchanges", 20),
+            }
+            for m in missions
+        ],
+        "bots": bot_summaries,
+    }
+
+
+async def query_manager_from_voxkage(
+    user_id: str,
+    question: str,
+    session_id: str | None = None,
+) -> str:
+    """Lets VoxKage visibly consult @Manager inside the active session and stream @Manager's authentic reply."""
+    snapshot = await asyncio.to_thread(inspect_swarm_snapshot, user_id)
+    active_missions = snapshot.get("active_missions") or []
+    profile = await asyncio.to_thread(get_user_settings_profile, user_id)
+    active_model = (profile or {}).get("selected_model") or "Auto Free"
+
+    cap_hit = False
+    cap_reply = ""
+    if active_missions:
+        m = active_missions[0]
+        if int(m.get("exchange_count") or 0) >= int(m.get("max_exchanges") or MAX_INTER_AGENT_EXCHANGES):
+            cap_hit = True
+            cap_reply = f"I've hit the 20-message exchange ceiling on active mission '{m['goal']}', currently tracking workers: {m['workers']}."
+        else:
+            await asyncio.to_thread(
+                update_agent_mission,
+                m["id"],
+                {"exchange_count": int(m.get("exchange_count") or 0) + 1},
+            )
+
+    visible_rows: list[dict] = []
+    if session_id:
+        await asyncio.to_thread(mark_session_has_manager, session_id, user_id)
+        vox_inquiry = f"@Manager — {question}"
+        vox_row = await asyncio.to_thread(log_message, session_id, "assistant", vox_inquiry, None)
+        visible_rows.append(vox_row)
+        await _emit_bot_message_appended(user_id, session_id, vox_row)
+
+    ask_start = time.monotonic()
+    ask_stream_id = _new_stream_id("ask-mgr")
+    bots_desc = ", ".join(f"{b['handle']} ({b['status']})" for b in snapshot.get("bots", [])) or "Manager (idle)"
+    ask_steps: list[dict] = [{
+        "id": f"{ask_stream_id}-inspect",
+        "label": f"Inspected live swarm ({len(active_missions)} active missions)",
+        "shortLabel": "@Manager checking live status...",
+        "type": "system",
+        "status": "success",
+        "thoughtText": f"Bots: {bots_desc}",
+    }]
+
+    if session_id:
+        await _emit_bot_stream_start(user_id, session_id, ask_stream_id, "@Manager", ask_steps)
+
+    if cap_hit:
+        reply = cap_reply
+        if session_id:
+            await _emit_bot_stream_delta(user_id, session_id, ask_stream_id, reply, "@Manager")
+    else:
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    f"{get_manager_system_prompt()}\n\n"
+                    "VoxKage is asking you directly in front of the user.\n"
+                    "Reply directly to VoxKage & the user cleanly, strictly grounded in the LIVE swarm snapshot below. "
+                    "If no workers are working and no missions are running, state clearly that you are Free/Idle.\n"
+                    f"Live Swarm Snapshot:\n{json.dumps(snapshot, indent=2)}"
+                ),
+            },
+            {"role": "user", "content": f"[VoxKage asking @Manager]: {question}"},
+        ]
+
+        async def _on_ask_reasoning(r_t: str):
+            if session_id:
+                await _emit_bot_thinking_step(
+                    user_id,
+                    session_id,
+                    ask_stream_id,
+                    {
+                        "id": f"{ask_stream_id}-reason",
+                        "label": "Evaluating live status report",
+                        "shortLabel": "@Manager preparing status reply...",
+                        "type": "thought",
+                        "status": "pending",
+                        "thoughtText": r_t[-1200:],
+                    },
+                    ask_steps,
+                    sender_agent="@Manager",
+                    complete_prior=False,
+                )
+
+        async def _on_ask_token(dt: str):
+            if session_id:
+                await _emit_bot_stream_delta(user_id, session_id, ask_stream_id, dt, "@Manager")
+
+        meta_out: dict = {}
+        reply, _ = await _call_kilo_chat(
+            messages=messages,
+            model_key=active_model,
+            variant="Low",
+            tools=None,
+            user_id=user_id,
+            on_token=_on_ask_token if session_id else None,
+            on_reasoning=_on_ask_reasoning if session_id else None,
+            meta_out=meta_out,
+        )
+        if meta_out.get("reasoning") and session_id:
+            await _emit_bot_thinking_step(
+                user_id,
+                session_id,
+                ask_stream_id,
+                {
+                    "id": f"{ask_stream_id}-reason",
+                    "label": "Evaluating live status report",
+                    "type": "thought",
+                    "status": "success",
+                    "thoughtText": meta_out["reasoning"][-1200:],
+                },
+                ask_steps,
+                sender_agent="@Manager",
+            )
+
+    ask_dur = max(0.2, round(time.monotonic() - ask_start, 2))
+    for s in ask_steps:
+        if s.get("status") == "pending":
+            s["status"] = "success"
+
+    if session_id:
+        mgr_row = await asyncio.to_thread(
+            log_message,
+            session_id,
+            "assistant",
+            reply,
+            "@Manager",
+            ask_steps,
+            ask_dur,
+        )
+        visible_rows.append(mgr_row)
+        await _emit_bot_stream_done(user_id, session_id, ask_stream_id, ask_dur, ask_steps, "@Manager", reply, message_id=(mgr_row or {}).get("id"))
+
+    return json.dumps({
+        "status": "cap_reached" if cap_hit else "ok",
+        "visible_in_chat": bool(session_id),
+        "visible_messages": visible_rows,
+        "manager_reply": reply,
+        "snapshot": snapshot,
+        "instruction": (
+            "Your visible @Manager inquiry and @Manager's live response have ALREADY been posted in chat in front of the user. "
+            "Close naturally with ONE brief JARVIS confirmation sentence without repeating @Manager's answer verbatim."
+            if session_id
+            else ""
+        ),
+    })

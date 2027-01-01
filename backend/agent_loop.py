@@ -480,6 +480,10 @@ def get_tool_label(name: str, args: dict) -> str:
         if completed:
             return f"Tasks updated ({len(completed)} completed)"
         return "Update Task List"
+    elif name == "check_manager_status":
+        return "Check @Manager Status"
+    elif name == "ask_manager":
+        return "Consult @Manager"
     elif "__" in name:
         provider, mcp_tool = name.split("__", 1)
         return f"[{provider.title()} MCP] {mcp_tool.replace('_', ' ').title()}"
@@ -1184,6 +1188,20 @@ async def execute_tool_call_v2(
                 "completed_tasks": completed_arg,
                 "current_task": current_arg
             })
+            return (tc_id, tool_output, True)
+
+        elif name == "check_manager_status":
+            await send_to_client({"type": "hud_log", "content": "Checking @Manager & swarm status..."})
+            from swarm_orchestrator import inspect_swarm_snapshot
+            snapshot = await asyncio.to_thread(inspect_swarm_snapshot, user_id)
+            tool_output = json.dumps(snapshot)
+            return (tc_id, tool_output, True)
+
+        elif name == "ask_manager":
+            question_arg = args.get("question") or "What is your current status and what are your bots doing?"
+            await send_to_client({"type": "hud_log", "content": "Asking @Manager visibly in chat..."})
+            from swarm_orchestrator import query_manager_from_voxkage
+            tool_output = await query_manager_from_voxkage(user_id, question_arg, session_id=session_id)
             return (tc_id, tool_output, True)
 
         # --- Route Memories & Problems ---

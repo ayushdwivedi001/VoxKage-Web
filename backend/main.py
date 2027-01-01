@@ -20,6 +20,7 @@ from routers.mcp_router import router as mcp_router
 from routers.media_router import router as media_router
 from routers.models_router import router as models_router
 from routers.websocket_router import router as websocket_router
+from routers.bots_router import router as bots_router
 
 app = FastAPI(title="VoxKage Web API", version="2026.06.30")
 
@@ -48,11 +49,27 @@ app.include_router(mcp_router)
 app.include_router(media_router)
 app.include_router(models_router)
 app.include_router(websocket_router)
+app.include_router(bots_router)
 
 
 @app.on_event("startup")
 async def startup_event():
     asyncio.create_task(websocket_heartbeat_loop())
+    try:
+        from database import get_db, execute_with_retry
+        db = get_db()
+        # Recover cleanly after container restart so interrupted workers never stay locked forever
+        execute_with_retry(
+            db.table("vox_bots").delete().eq("lifecycle", "temporary")
+        )
+        execute_with_retry(
+            db.table("vox_bots").update({"status": "idle", "current_mission_id": None, "step_count": 0}).neq("status", "idle")
+        )
+        execute_with_retry(
+            db.table("agent_missions").update({"status": "failed"}).in_("status", ["planning", "running", "synthesizing"])
+        )
+    except Exception as rec_err:
+        print(f"[-] Swarm recovery notice: {rec_err}")
     try:
         from scheduler import start_scheduler
         await start_scheduler()

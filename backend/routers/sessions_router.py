@@ -594,7 +594,15 @@ async def log_agent_response(
             print(f"[-] Workspace snapshot sync warning: {e}")
 
     asyncio.create_task(
-        asyncio.to_thread(log_message, session_id, "assistant", final_content, req.sender_agent)
+        asyncio.to_thread(
+            log_message,
+            session_id,
+            "assistant",
+            final_content,
+            req.sender_agent,
+            req.thinking_steps,
+            req.thinking_duration,
+        )
     )
     return {"status": "success"}
 

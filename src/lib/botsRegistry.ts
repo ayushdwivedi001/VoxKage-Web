@@ -1,154 +1,209 @@
 "use client";
 
 import { useMemo, useSyncExternalStore } from "react";
+import { fetchBotsApi } from "@/lib/api";
 
 export type BotLifecycle = "permanent" | "temporary";
 
 export interface BotTodoItem {
   id: string;
-  label: string;
-  done: boolean;
-}
-
-export interface BotPreviewMessage {
-  id: string;
-  sender: "user" | "bot" | "system";
   text: string;
-  timestamp: string;
+  status: "pending" | "in_progress" | "completed";
 }
 
 export interface VoxBot {
   id: string;
   name: string;
+  handle: string;
   role: string;
-  personality: string;
+  role_summary: string;
+  instructions: string;
   lifecycle: BotLifecycle;
-  status: "idle" | "busy";
-  busyTask?: string;
-  modelLabel: string;
-  isSystem?: boolean;
-  unreadCount?: number;
+  assigned_model: string | null;
+  status: "idle" | "working" | "error";
+  current_mission_id?: string | null;
+  active_session_id?: string | null;
+  step_count: number;
+  max_steps: number;
   todos: BotTodoItem[];
-  messages: BotPreviewMessage[];
+  unread_count: number;
+  isSystem: boolean;
+  is_system: boolean;
 }
 
-export const CUSTOM_BOTS_STORAGE_KEY = "voxkage_voxbots_custom_v1";
-export const BOTS_STORAGE_EVENT = "voxkage-voxbots-updated";
-const EMPTY_STORAGE = "[]";
+export const BOTS_STORE_EVENT = "voxkage-bots-store-updated";
 
 /**
- * Formats any bot display name with a single leading @ handle (e.g. "@Manager", "@Researcher").
+ * Strips any leading @s/spaces and collapses internal whitespace cleanly to a single @Handle.
  */
 export function formatBotHandle(rawName: string): string {
-  const cleaned = rawName.trim().replace(/^@+/, "");
+  let cleaned = (rawName || "").trim();
+  while (cleaned.startsWith("@")) {
+    cleaned = cleaned.slice(1).trim();
+  }
+  cleaned = cleaned.replace(/\s+/g, "-");
   if (!cleaned) return "";
   return `@${cleaned}`;
+}
+
+export function stripLeadingAt(rawHandle: string): string {
+  let cleaned = (rawHandle || "").trim();
+  while (cleaned.startsWith("@")) {
+    cleaned = cleaned.slice(1).trim();
+  }
+  return cleaned;
 }
 
 export const DEFAULT_MANAGER_BOT: VoxBot = {
   id: "system-manager",
   name: "@Manager",
+  handle: "@Manager",
   role: "Chief Orchestrator · Assigns & coordinates specialist bots",
-  personality:
-    "Delegates research, coding, verification, and recurring personal briefings to permanent bots or temporary sub-agents. Escalates confirmations to sir and delivers crisp executive summaries.",
+  role_summary: "Chief Orchestrator · Assigns & coordinates specialist bots",
+  instructions:
+    "Chief Orchestrator inside VoxBots responsible for evaluating permanent specialists, delegating missions, monitoring worker progress, and synthesizing verified reports.",
   lifecycle: "permanent",
+  assigned_model: null,
   status: "idle",
-  modelLabel: "User Active Model",
+  current_mission_id: null,
+  active_session_id: null,
+  step_count: 0,
+  max_steps: 18,
+  todos: [],
+  unread_count: 0,
   isSystem: true,
-  todos: [
-    {
-      id: "mgr-todo-1",
-      label: "Monitor permanent specialist roster",
-      done: true,
-    },
-    {
-      id: "mgr-todo-2",
-      label: "Route @Manager missions to sub-agents when requested",
-      done: false,
-    },
-    {
-      id: "mgr-todo-3",
-      label: "Deliver offline summary briefings via Gmail when closed",
-      done: false,
-    },
-  ],
-  messages: [],
+  is_system: true,
 };
 
-function subscribeBotsStorage(callback: () => void) {
-  const onStorage = (e: StorageEvent) => {
-    if (!e.key || e.key === CUSTOM_BOTS_STORAGE_KEY) callback();
+function normalizeBotTodos(rawTodos: unknown): BotTodoItem[] {
+  if (!Array.isArray(rawTodos)) return [];
+  return rawTodos
+    .map((item, idx) => {
+      if (!item || typeof item !== "object") return null;
+      const rec = item as Record<string, unknown>;
+      const text = String(rec.text || rec.label || "").trim();
+      if (!text) return null;
+      const statusRaw = String(rec.status || (rec.done ? "completed" : "pending"));
+      const status: BotTodoItem["status"] =
+        statusRaw === "completed" || statusRaw === "in_progress" ? statusRaw : "pending";
+      return {
+        id: String(rec.id || `todo-${idx + 1}`),
+        text,
+        status,
+      };
+    })
+    .filter((x): x is BotTodoItem => x !== null);
+}
+
+export function normalizeBotRecord(raw: Record<string, unknown>): VoxBot {
+  const handle = formatBotHandle(String(raw.handle || raw.name || "@Worker"));
+  const roleSummary = String(
+    raw.role_summary || raw.role || "Autonomous specialist agent"
+  );
+  const instructions = String(raw.instructions || roleSummary || "");
+  const isSys = Boolean(raw.is_system ?? raw.isSystem ?? handle.toLowerCase() === "@manager");
+  const statusRaw = String(raw.status || "idle");
+  const status: VoxBot["status"] =
+    statusRaw === "working" || statusRaw === "busy"
+      ? "working"
+      : statusRaw === "error"
+      ? "error"
+      : "idle";
+
+  return {
+    id: String(raw.id || `bot-${handle.toLowerCase()}`),
+    name: handle,
+    handle,
+    role: roleSummary,
+    role_summary: roleSummary,
+    instructions,
+    lifecycle: raw.lifecycle === "temporary" ? "temporary" : "permanent",
+    assigned_model: raw.assigned_model ? String(raw.assigned_model) : null,
+    status,
+    current_mission_id: raw.current_mission_id ? String(raw.current_mission_id) : null,
+    active_session_id: raw.active_session_id ? String(raw.active_session_id) : null,
+    step_count: Number(raw.step_count || 0),
+    max_steps: Number(raw.max_steps || 18),
+    todos: normalizeBotTodos(raw.todos),
+    unread_count: Number(raw.unread_count || 0),
+    isSystem: isSys,
+    is_system: isSys,
   };
-  window.addEventListener("storage", onStorage);
-  window.addEventListener(BOTS_STORAGE_EVENT, callback);
-  return () => {
-    window.removeEventListener("storage", onStorage);
-    window.removeEventListener(BOTS_STORAGE_EVENT, callback);
-  };
+}
+
+let inMemoryBots: VoxBot[] = [DEFAULT_MANAGER_BOT];
+let serializedBotsSnapshot = JSON.stringify(inMemoryBots);
+
+export function setBotsStore(rawBots: Array<Record<string, unknown>>) {
+  const normalized = (Array.isArray(rawBots) ? rawBots : []).map(normalizeBotRecord);
+  const hasManager = normalized.some((b) => b.isSystem || b.handle.toLowerCase() === "@manager");
+  inMemoryBots = hasManager ? normalized : [DEFAULT_MANAGER_BOT, ...normalized];
+  serializedBotsSnapshot = JSON.stringify(inMemoryBots);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(BOTS_STORE_EVENT));
+  }
+}
+
+export function resetBotsStore() {
+  inMemoryBots = [DEFAULT_MANAGER_BOT];
+  serializedBotsSnapshot = JSON.stringify(inMemoryBots);
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(BOTS_STORE_EVENT));
+  }
+}
+
+export async function refreshBotsStore(): Promise<VoxBot[]> {
+  try {
+    const raw = await fetchBotsApi();
+    setBotsStore(raw);
+    return inMemoryBots;
+  } catch (e) {
+    console.warn("Failed to refresh VoxBots from backend:", e);
+    return inMemoryBots;
+  }
+}
+
+function subscribeBotsStore(callback: () => void) {
+  window.addEventListener(BOTS_STORE_EVENT, callback);
+  return () => window.removeEventListener(BOTS_STORE_EVENT, callback);
 }
 
 function getBotsSnapshot(): string {
-  if (typeof window === "undefined") return EMPTY_STORAGE;
-  try {
-    return window.localStorage.getItem(CUSTOM_BOTS_STORAGE_KEY) || EMPTY_STORAGE;
-  } catch {
-    return EMPTY_STORAGE;
-  }
+  return serializedBotsSnapshot;
 }
 
+const SERVER_DEFAULT_SNAPSHOT = JSON.stringify([DEFAULT_MANAGER_BOT]);
 function getBotsServerSnapshot(): string {
-  return EMPTY_STORAGE;
-}
-
-export function writeCustomBots(bots: VoxBot[]) {
-  if (typeof window === "undefined") return;
-  try {
-    const normalized = bots.map((b) => ({
-      ...b,
-      name: formatBotHandle(b.name) || b.name,
-    }));
-    window.localStorage.setItem(CUSTOM_BOTS_STORAGE_KEY, JSON.stringify(normalized));
-    window.dispatchEvent(new Event(BOTS_STORAGE_EVENT));
-  } catch {
-    // Ignore storage quota errors in preview mode
-  }
+  return SERVER_DEFAULT_SNAPSHOT;
 }
 
 /**
- * Reactive SSR-safe hook returning custom user-created bots and the combined roster (@Manager first).
+ * Reactive SSR-safe hook returning synced Supabase VoxBots (@Manager first).
  */
 export function useVoxBotsRegistry() {
-  const rawStored = useSyncExternalStore(
-    subscribeBotsStorage,
+  const rawJson = useSyncExternalStore(
+    subscribeBotsStore,
     getBotsSnapshot,
     getBotsServerSnapshot
   );
 
-  const customBots = useMemo<VoxBot[]>(() => {
+  const bots = useMemo<VoxBot[]>(() => {
     try {
-      const parsed = JSON.parse(rawStored);
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter(
-          (b): b is VoxBot =>
-            Boolean(b && typeof b.id === "string" && typeof b.name === "string" && !b.isSystem)
-        )
-        .map((b) => ({
-          ...b,
-          name: formatBotHandle(b.name) || b.name,
-        }));
+      const parsed = JSON.parse(rawJson);
+      return Array.isArray(parsed) && parsed.length > 0 ? parsed : [DEFAULT_MANAGER_BOT];
     } catch {
-      return [];
+      return [DEFAULT_MANAGER_BOT];
     }
-  }, [rawStored]);
+  }, [rawJson]);
 
-  const mentionableBots = useMemo<VoxBot[]>(
-    () => [DEFAULT_MANAGER_BOT, ...customBots],
-    [customBots]
+  const customBots = useMemo(
+    () => bots.filter((b) => !b.isSystem),
+    [bots]
   );
 
   return {
+    bots,
     customBots,
-    mentionableBots,
+    mentionableBots: bots,
   };
 }

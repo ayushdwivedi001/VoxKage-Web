@@ -1,7 +1,14 @@
 "use client";
 
 import React from "react";
-import { Message, WorkspaceFileEntry, computeSessionFiles, mergeWorkspaceFiles } from "@/lib/chatHelpers";
+import {
+  Message,
+  WorkspaceFileEntry,
+  computeSessionFiles,
+  mapDbMessageToUi,
+  mergeWorkspaceFiles,
+  serializeThinkingStepsForDb,
+} from "@/lib/chatHelpers";
 import { Attachment } from "@/components/MessageAttachmentsRow";
 import { getStoredBuildMode, setStoredBuildMode } from "@/lib/buildModeStore";
 import { runHiddenPreviewVerification } from "@/lib/previewSandbox";
@@ -14,9 +21,68 @@ import {
   editSessionMessage,
   logMessageFeedback,
   compactSession,
+  dispatchManagerMissionApi,
+  cancelManagerMissionApi,
   BACKEND_URL,
   getToken,
 } from "@/lib/api";
+
+function extractVisibleMessagesFromToolResults(results: Array<{ content?: unknown }>): Message[] {
+  const out: Message[] = [];
+  for (const r of results || []) {
+    try {
+      if (!r?.content || typeof r.content !== "string") continue;
+      const parsed = JSON.parse(r.content);
+      if (parsed?.visible_in_chat && Array.isArray(parsed.visible_messages)) {
+        for (const vm of parsed.visible_messages) {
+          if (vm && typeof vm === "object" && "id" in vm) {
+            out.push(mapDbMessageToUi(vm as Record<string, unknown>));
+          }
+        }
+      }
+    } catch {}
+  }
+  return out;
+}
+
+function insertVisibleMessagesBeforeAnchor(
+  list: Message[],
+  anchorId: string,
+  incoming: Message[]
+): Message[] {
+  if (!incoming || incoming.length === 0) return list;
+  let next = [...list];
+  for (const vm of incoming) {
+    if (next.some((m) => m.id === vm.id)) continue;
+    // Upgrade any matching in-flight WS stream bubble in place to its persisted DB row
+    const activeStreamIdx = next.findIndex(
+      (m) =>
+        m.id !== anchorId &&
+        m.status !== "completed" &&
+        (m.senderAgent || undefined) === (vm.senderAgent || undefined) &&
+        (!m.content || m.content.trim() === vm.content.trim() || vm.content.startsWith(m.content))
+    );
+    if (activeStreamIdx !== -1) {
+      next[activeStreamIdx] = {
+        ...vm,
+        thinkingSteps:
+          vm.thinkingSteps && vm.thinkingSteps.length > 0
+            ? vm.thinkingSteps
+            : next[activeStreamIdx].thinkingSteps || [],
+        thinkingDuration:
+          vm.thinkingDuration ?? next[activeStreamIdx].thinkingDuration,
+      };
+      continue;
+    }
+    const anchorIdx = next.findIndex((m) => m.id === anchorId);
+    if (anchorIdx !== -1) {
+      next = [...next.slice(0, anchorIdx), vm, ...next.slice(anchorIdx)];
+    } else {
+      next.push(vm);
+    }
+  }
+  return next;
+}
 
 const isRunnableWebFile = (fname: string) => /\.(html?|jsx?|tsx?|css)$/i.test(fname);
 
@@ -179,6 +245,11 @@ export default function useAgentCompletion({
   createSessionBotId = null,
 }: UseAgentCompletionProps) {
   const [isStreaming, setIsStreaming] = React.useState(false);
+  const activeMissionIdRef = React.useRef<string | null>(null);
+  const messagesRef = React.useRef<Message[]>(messages);
+  React.useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
   const [buildMode, _setBuildModeState] = React.useState<"Work" | "Plan">(getStoredBuildMode);
   // Ref mirrors buildMode state so streaming closures always read the live value (no stale closure)
   const buildModeRef = React.useRef<"Work" | "Plan">(buildMode);
@@ -412,6 +483,13 @@ export default function useAgentCompletion({
 
   const handleStopGeneration = () => {
     setIsStreaming(false);
+    if (activeMissionIdRef.current) {
+      const mId = activeMissionIdRef.current;
+      activeMissionIdRef.current = null;
+      cancelManagerMissionApi(mId).catch((err) =>
+        console.warn("Mission cancel notice:", err)
+      );
+    }
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -536,6 +614,82 @@ export default function useAgentCompletion({
         }
       } else {
         runCompaction(sessionId);
+      }
+      return;
+    }
+
+    // Durable HF Spaces @Manager Swarm Orchestration path (survives tab/phone close)
+    const isManagerMention = /(?:^|[\s\u00A0])@Manager\b/i.test(text);
+    const shouldRouteToManagerOrchestrator =
+      targetAgent === "@Manager" || (isManagerMention && !text.trim().startsWith("/compact"));
+
+    if (shouldRouteToManagerOrchestrator) {
+      setMessages((prev) => {
+        const copy = [...prev];
+        const idx = copy.findIndex((m) => m.id === assistantMsg.id);
+        if (idx !== -1) {
+          copy[idx] = {
+            ...copy[idx],
+            senderAgent: "@Manager",
+            thinkingSteps: [
+              {
+                id: "step-mgr-init",
+                label: "@Manager inspecting permanent bots & planning...",
+                shortLabel: "@Manager is planning...",
+                status: "pending",
+              },
+            ],
+          };
+        }
+        return copy;
+      });
+
+      try {
+        const activeDraft = draftSessionId;
+        const dispatchRes = await dispatchManagerMissionApi({
+          origin_session_id: sessionId,
+          message: text.trim(),
+          model: selectedModel,
+          variant: selectedVariant,
+          attachments: finalAttachments,
+          source: targetAgent === "@Manager" ? "bots" : "home",
+        });
+
+        activeMissionIdRef.current = dispatchRes.mission_id || null;
+        const targetSid = dispatchRes.session_id;
+        if (!sessionId && targetSid) {
+          setCurrentSessionId(targetSid);
+          const createdSess = dispatchRes.session;
+          if (createdSess) {
+            setChatTitle(createdSess.name || "@Manager");
+            setSessionsList((prev) => [createdSess, ...prev]);
+          }
+          if (activeDraft) {
+            try {
+              await adoptDraftFiles(targetSid, activeDraft);
+            } catch {}
+            setDraftSessionId(null);
+          }
+        } else if (sessionId) {
+          setSessionsList((prev) =>
+            prev.map((s) => (s.id === sessionId ? { ...s, has_manager: true } : s))
+          );
+        }
+      } catch (mgrErr: any) {
+        console.error("Failed to dispatch @Manager mission:", mgrErr);
+        setIsStreaming(false);
+        setMessages((prev) => {
+          const copy = [...prev];
+          const idx = copy.findIndex((m) => m.id === assistantMsg.id);
+          if (idx !== -1) {
+            copy[idx] = {
+              ...copy[idx],
+              content: `[System Error: ${mgrErr?.message || "Failed to start @Manager mission"}]`,
+              status: "completed",
+            };
+          }
+          return copy;
+        });
       }
       return;
     }
@@ -1091,7 +1245,8 @@ export default function useAgentCompletion({
 
                 copy[idx].thinkingSteps = updatedSteps;
               }
-              return copy;
+              const inserted = extractVisibleMessagesFromToolResults(toolExecRes.results);
+              return insertVisibleMessagesBeforeAnchor(copy, activeAssistantMsgId, inserted);
             });
 
             const tags = toolExecRes.tags || {};
@@ -1225,7 +1380,21 @@ export default function useAgentCompletion({
         }
 
         const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-        logAssistantResponse(actualSessionId, cleanFinalToLog, accumulatedCreatedFiles, liveWorkspaceSnapshot, responderAgent).catch((err) =>
+        const activeSnap = messagesRef.current.find((m) => m.id === activeAssistantMsgId);
+        const finalElapsed = Math.max(
+          (Date.now() - (activeSnap?.thinkingStart || Date.now())) / 1000,
+          0.1
+        );
+        const stepsForDb = serializeThinkingStepsForDb(activeSnap?.thinkingSteps);
+        logAssistantResponse(
+          actualSessionId,
+          cleanFinalToLog,
+          accumulatedCreatedFiles,
+          liveWorkspaceSnapshot,
+          responderAgent,
+          stepsForDb,
+          Number(finalElapsed.toFixed(2))
+        ).catch((err) =>
           console.error("Failed to log assistant response:", err)
         );
 
@@ -1882,7 +2051,8 @@ export default function useAgentCompletion({
 
                   copy[idx].thinkingSteps = updatedSteps;
                 }
-                return copy;
+                const inserted = extractVisibleMessagesFromToolResults(toolExecRes.results);
+                return insertVisibleMessagesBeforeAnchor(copy, activeAssistantMsgId, inserted);
               });
 
               const tags = toolExecRes.tags || {};
@@ -2018,7 +2188,21 @@ export default function useAgentCompletion({
           }
 
           const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-          logAssistantResponse(currentSessionId!, cleanFinalToLog, accumulatedCreatedFiles, liveWorkspaceSnapshot, responderAgent).catch((err) =>
+          const activeSnap = messagesRef.current.find((m) => m.id === activeAssistantMsgId);
+          const finalElapsed = Math.max(
+            (Date.now() - (activeSnap?.thinkingStart || Date.now())) / 1000,
+            0.1
+          );
+          const stepsForDb = serializeThinkingStepsForDb(activeSnap?.thinkingSteps);
+          logAssistantResponse(
+            currentSessionId!,
+            cleanFinalToLog,
+            accumulatedCreatedFiles,
+            liveWorkspaceSnapshot,
+            responderAgent,
+            stepsForDb,
+            Number(finalElapsed.toFixed(2))
+          ).catch((err) =>
             console.error("Failed to log assistant response:", err)
           );
 
@@ -2134,11 +2318,14 @@ export default function useAgentCompletion({
 
   return {
     isStreaming,
+    setIsStreaming,
+    activeMissionIdRef,
     wordArtifacts,
     buildMode,
     setBuildMode,
     activeTasks,
     setActiveTasks,
+    setSessionTasks,
     handleProceedPlan,
     handleStopGeneration,
     handleSendMessage,

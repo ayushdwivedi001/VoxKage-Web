@@ -237,6 +237,45 @@ async def websocket_chat_endpoint(websocket: WebSocket, session_id: str, token: 
         reader_task.cancel()
 
 
+@router.websocket("/ws/user")
+async def websocket_user_endpoint(websocket: WebSocket, token: str = Query(...)):
+    """Persistent user-level WebSocket for live VoxBots roster updates, todos, and active view presence."""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user: str = payload.get("sub")
+        if not user:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+    except JWTError:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    await manager.connect_chat(user, websocket)
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                data = json.loads(raw)
+                msg_type = data.get("type")
+                if msg_type == "pong":
+                    continue
+                if msg_type == "presence":
+                    manager.set_presence(
+                        user,
+                        websocket,
+                        view=data.get("view", "chat"),
+                        bot_id=data.get("bot_id"),
+                        session_id=data.get("session_id"),
+                        visible=data.get("visible", True),
+                    )
+            except Exception:
+                pass
+    except WebSocketDisconnect:
+        manager.disconnect_chat(user, websocket)
+    except Exception:
+        manager.disconnect_chat(user, websocket)
+
+
 @router.websocket("/ws/laptop")
 async def websocket_laptop_endpoint(websocket: WebSocket, token: str = Query(...)):
     try:

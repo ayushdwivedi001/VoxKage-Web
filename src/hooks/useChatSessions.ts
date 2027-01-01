@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
-import { Message, WorkspaceFileEntry } from "@/lib/chatHelpers";
+import { mapDbMessageToUi, Message, WorkspaceFileEntry } from "@/lib/chatHelpers";
 import {
   fetchSessions,
   fetchSessionMessages,
@@ -237,14 +237,7 @@ export default function useChatSessions({
           setChatTitle(data.name);
           loadSessionsOnly();
         } else if (data.type === "messages_synced" && Array.isArray(data.messages)) {
-          const mapped = data.messages.map((m: any) => ({
-            id: m.id,
-            role: m.role,
-            content: m.content,
-            senderAgent: m.sender_agent || undefined,
-            status: "completed" as const,
-            thinkingSteps: [],
-          }));
+          const mapped = data.messages.map(mapDbMessageToUi);
           setMessages(mapped);
         }
       } catch (err) {
@@ -300,14 +293,7 @@ export default function useChatSessions({
     try {
       const { messages: history, workspaceFiles: loadedWsFiles, contextPercent: loadedPercent } =
         await fetchSessionMessages(sessionId);
-      const mapped = history.map((m: any) => ({
-        id: m.id,
-        role: m.role,
-        content: m.content,
-        senderAgent: m.sender_agent || undefined,
-        status: "completed" as const,
-        thinkingSteps: [],
-      }));
+      const mapped = history.map(mapDbMessageToUi);
       setMessagesCache((prev) => ({ ...prev, [sessionId]: mapped }));
       setCurrentSessionId((prevId) => {
         if (prevId === sessionId) {

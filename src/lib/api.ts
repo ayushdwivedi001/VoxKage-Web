@@ -468,14 +468,18 @@ export async function logAssistantResponse(
   sessionId: string,
   content: string,
   createdFiles?: Record<string, string>,
-  workspaceSnapshot?: Record<string, any>,
-  senderAgent?: string | null
+  workspaceSnapshot?: Record<string, unknown>,
+  senderAgent?: string | null,
+  thinkingSteps?: Array<Record<string, unknown>>,
+  thinkingDuration?: number
 ) {
   return apiRequest(`/sessions/${sessionId}/log`, "POST", {
     content,
     created_files: createdFiles,
     workspace_snapshot: workspaceSnapshot,
-    sender_agent: senderAgent || undefined
+    sender_agent: senderAgent || undefined,
+    thinking_steps: thinkingSteps && thinkingSteps.length > 0 ? thinkingSteps : undefined,
+    thinking_duration: typeof thinkingDuration === "number" ? thinkingDuration : undefined,
   });
 }
 
@@ -592,4 +596,93 @@ export async function updateUserMemory(
 export async function deleteUserMemory(memoryId: string): Promise<void> {
   await apiRequest(`/user/memories/${encodeURIComponent(memoryId)}`, "DELETE");
 }
+
+// --- VoxBots & Multi-Agent Swarm API ---
+
+export async function fetchBotsApi() {
+  const res = await apiRequest("/bots", "GET");
+  return Array.isArray(res?.bots) ? res.bots : [];
+}
+
+export async function createBotApi(payload: {
+  name: string;
+  instructions: string;
+  assigned_model?: string | null;
+}) {
+  const res = await apiRequest("/bots", "POST", payload);
+  return res?.bot;
+}
+
+export async function updateBotApi(
+  botId: string,
+  payload: { name?: string; instructions?: string; assigned_model?: string | null }
+) {
+  const res = await apiRequest(`/bots/${encodeURIComponent(botId)}`, "PUT", payload);
+  return res?.bot;
+}
+
+export async function deleteBotApi(botId: string) {
+  return apiRequest(`/bots/${encodeURIComponent(botId)}`, "DELETE");
+}
+
+export async function markBotReadApi(botId: string) {
+  return apiRequest(`/bots/${encodeURIComponent(botId)}/read`, "POST", {});
+}
+
+export async function dispatchManagerMissionApi(payload: {
+  origin_session_id?: string | null;
+  message: string;
+  model?: string;
+  variant?: string;
+  attachments?: any[];
+  source?: "home" | "bots";
+}) {
+  const options: Intl.DateTimeFormatOptions = {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  };
+  const clientTime = new Intl.DateTimeFormat("en-US", options).format(new Date()).replace(" at ", ", ");
+
+  return apiRequest("/bots/mission/start", "POST", {
+    ...payload,
+    client_time: clientTime,
+  });
+}
+
+export async function cancelManagerMissionApi(missionId: string) {
+  return apiRequest(`/bots/mission/${encodeURIComponent(missionId)}/cancel`, "POST", {});
+}
+
+export async function sendBotDirectMessageApi(
+  botId: string,
+  payload: {
+    message: string;
+    model?: string | null;
+    variant?: string;
+    attachments?: any[];
+  }
+) {
+  const options: Intl.DateTimeFormatOptions = {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: true,
+  };
+  const clientTime = new Intl.DateTimeFormat("en-US", options).format(new Date()).replace(" at ", ", ");
+  return apiRequest(`/bots/${encodeURIComponent(botId)}/message`, "POST", {
+    ...payload,
+    client_time: clientTime,
+  });
+}
+
 

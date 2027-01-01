@@ -86,6 +86,243 @@ export interface Message {
   isPlanExecuted?: boolean;
 }
 
+export interface BotSocketEvent {
+  type?: string;
+  session_id?: string;
+  stream_id?: string;
+  message_id?: string;
+  sender_agent?: string | null;
+  thinking_start?: number;
+  thinking_duration?: number;
+  thinking_steps?: ThinkingStep[];
+  step?: ThinkingStep;
+  content?: string;
+  message?: Record<string, unknown>;
+  messages?: Array<Record<string, unknown>>;
+}
+
+export function mapDbMessageToUi(m: Record<string, unknown>): Message {
+  return {
+    id: String(m.id ?? ""),
+    role: m.role === "user" ? "user" : "assistant",
+    content: String(m.content ?? ""),
+    senderAgent: m.sender_agent ? String(m.sender_agent) : undefined,
+    status: "completed",
+    thinkingSteps: Array.isArray(m.thinking_steps) ? (m.thinking_steps as ThinkingStep[]) : [],
+    thinkingDuration: typeof m.thinking_duration === "number" ? m.thinking_duration : undefined,
+  };
+}
+
+export function serializeThinkingStepsForDb(steps?: ThinkingStep[]): Array<Record<string, unknown>> | undefined {
+  if (!steps || steps.length === 0) return undefined;
+  return steps.map((s) => ({
+    id: s.id,
+    label: s.label,
+    ...(s.shortLabel ? { shortLabel: s.shortLabel } : {}),
+    status: s.status === "pending" ? "success" : s.status,
+    ...(s.type ? { type: s.type } : {}),
+    ...(s.toolName ? { toolName: s.toolName } : {}),
+    ...(s.thoughtText ? { thoughtText: s.thoughtText.slice(0, 1500) } : {}),
+    ...(Array.isArray(s.items) && s.items.length > 0 ? { items: s.items.slice(0, 20) } : {}),
+  }));
+}
+
+function insertBeforeActiveTail(list: Message[], incoming: Message): Message[] {
+  if (list.length === 0) return [incoming];
+  const last = list[list.length - 1];
+  const isTrailingActivePlaceholder =
+    last.role === "assistant" &&
+    (last.status === "thinking" || last.status === "streaming") &&
+    !last.senderAgent &&
+    (!last.content || !last.content.trim());
+  if (isTrailingActivePlaceholder) {
+    return [...list.slice(0, -1), incoming, last];
+  }
+  return [...list, incoming];
+}
+
+/**
+ * Pure reducer handling all live VoxBots / swarm WebSocket events consistently
+ * across Home Chat, @Manager room, and worker inspection rooms.
+ */
+export function applyBotSocketEventToMessages(prev: Message[], data: BotSocketEvent): Message[] {
+  if (!data || !data.type) return prev;
+
+  if (data.type === "bot_message_appended" && data.message) {
+    const incoming = mapDbMessageToUi(data.message);
+    if (prev.some((m) => m.id === incoming.id)) return prev;
+    return insertBeforeActiveTail(prev, incoming);
+  }
+
+  if (data.type === "bot_stream_start" && data.stream_id) {
+    if (prev.some((m) => m.id === data.stream_id)) return prev;
+    const copy = [...prev];
+    const lastIdx = copy.length - 1;
+    // Adopt optimistic thinking placeholder created when the user dispatched @Manager
+    if (
+      lastIdx >= 0 &&
+      copy[lastIdx].role === "assistant" &&
+      copy[lastIdx].status === "thinking" &&
+      !copy[lastIdx].content &&
+      copy[lastIdx].senderAgent === (data.sender_agent || undefined)
+    ) {
+      copy[lastIdx] = {
+        ...copy[lastIdx],
+        id: data.stream_id,
+        thinkingStart: data.thinking_start || copy[lastIdx].thinkingStart || Date.now(),
+        thinkingSteps:
+          Array.isArray(data.thinking_steps) && data.thinking_steps.length > 0
+            ? data.thinking_steps
+            : copy[lastIdx].thinkingSteps || [],
+      };
+      return copy;
+    }
+
+    const fresh: Message = {
+      id: data.stream_id,
+      role: "assistant",
+      content: "",
+      senderAgent: data.sender_agent || undefined,
+      status: "thinking",
+      thinkingStart: data.thinking_start || Date.now(),
+      thinkingSteps: Array.isArray(data.thinking_steps) ? data.thinking_steps : [],
+    };
+    return insertBeforeActiveTail(copy, fresh);
+  }
+
+  if (data.type === "bot_thinking_step" && data.step) {
+    const copy = [...prev];
+    let targetIdx = data.stream_id ? copy.findIndex((m) => m.id === data.stream_id) : -1;
+    if (targetIdx === -1) {
+      for (let i = copy.length - 1; i >= 0; i--) {
+        if (
+          copy[i].role === "assistant" &&
+          copy[i].status !== "completed" &&
+          (!data.sender_agent || copy[i].senderAgent === data.sender_agent)
+        ) {
+          targetIdx = i;
+          break;
+        }
+      }
+    }
+    if (targetIdx === -1) return prev;
+
+    const existingSteps = [...(copy[targetIdx].thinkingSteps || [])].filter(
+      (s) => s.id !== "step-mgr-init" && s.id !== "step-live-hud"
+    );
+    const incomingStep: ThinkingStep = data.step;
+    const matchIdx = existingSteps.findIndex((s) => s.id === incomingStep.id);
+
+    const markedPrior = existingSteps.map((s) =>
+      s.id !== incomingStep.id && s.status === "pending" && incomingStep.type !== "thought"
+        ? { ...s, status: "success" as const }
+        : s
+    );
+
+    if (matchIdx !== -1) {
+      markedPrior[matchIdx] = incomingStep;
+    } else {
+      markedPrior.push(incomingStep);
+    }
+
+    copy[targetIdx] = {
+      ...copy[targetIdx],
+      thinkingSteps: markedPrior,
+    };
+    return copy;
+  }
+
+  if (data.type === "bot_stream_delta" && data.stream_id && typeof data.content === "string") {
+    const copy = [...prev];
+    const targetIdx = copy.findIndex((m) => m.id === data.stream_id);
+    if (targetIdx === -1) {
+      const fresh: Message = {
+        id: data.stream_id,
+        role: "assistant",
+        content: data.content,
+        senderAgent: data.sender_agent || undefined,
+        status: "streaming",
+        thinkingStart: Date.now(),
+        thinkingSteps: [],
+      };
+      return insertBeforeActiveTail(copy, fresh);
+    }
+    copy[targetIdx] = {
+      ...copy[targetIdx],
+      content: (copy[targetIdx].content || "") + data.content,
+      status: "streaming",
+    };
+    return copy;
+  }
+
+  if (data.type === "bot_stream_done" && data.stream_id) {
+    const copy = [...prev];
+    const targetIdx = copy.findIndex(
+      (m) => m.id === data.stream_id || (data.message_id && m.id === data.message_id)
+    );
+    if (targetIdx === -1) return prev;
+    const finalSteps = (
+      Array.isArray(data.thinking_steps) && data.thinking_steps.length > 0
+        ? data.thinking_steps
+        : copy[targetIdx].thinkingSteps || []
+    ).map((s: ThinkingStep) => (s.status === "pending" ? { ...s, status: "success" as const } : s));
+
+    copy[targetIdx] = {
+      ...copy[targetIdx],
+      id: data.message_id ? String(data.message_id) : copy[targetIdx].id,
+      content: typeof data.content === "string" && data.content.length > 0 ? data.content : copy[targetIdx].content,
+      status: "completed",
+      thinkingDuration:
+        typeof data.thinking_duration === "number"
+          ? data.thinking_duration
+          : copy[targetIdx].thinkingDuration,
+      thinkingSteps: finalSteps,
+    };
+    return copy;
+  }
+
+  if (data.type === "hud_log" && data.content) {
+    const copy = [...prev];
+    for (let i = copy.length - 1; i >= 0; i--) {
+      if (copy[i].role === "assistant" && copy[i].status === "thinking") {
+        const steps = [...(copy[i].thinkingSteps || [])];
+        const hudIdx = steps.findIndex((s) => s.id === "step-live-hud" || s.id.startsWith("hud-"));
+        const hudStep: ThinkingStep = {
+          id: "step-live-hud",
+          label: String(data.content),
+          shortLabel: String(data.content),
+          status: "pending",
+          type: "system",
+        };
+        if (hudIdx !== -1) {
+          steps[hudIdx] = hudStep;
+        } else if (steps.length === 0) {
+          steps.push(hudStep);
+        } else {
+          // Keep existing steps and update/show transient HUD activity cleanly
+          steps.push(hudStep);
+        }
+        copy[i] = { ...copy[i], thinkingSteps: steps };
+        return copy;
+      }
+    }
+    return prev;
+  }
+
+  if (data.type === "messages_synced" && Array.isArray(data.messages)) {
+    const mapped: Message[] = data.messages.map(mapDbMessageToUi);
+    const activeTrailing = prev.filter(
+      (m) =>
+        m.role === "assistant" &&
+        (m.status === "thinking" || m.status === "streaming") &&
+        (!m.content || !mapped.some((dbm) => dbm.content === m.content && dbm.senderAgent === m.senderAgent))
+    );
+    return activeTrailing.length > 0 ? [...mapped, ...activeTrailing] : mapped;
+  }
+
+  return prev;
+}
+
 export const applyDiff = (currentCode: string, diffBlock: string): string => {
   const diffRegex = /<<<<<<< SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>> REPLACE/g;
   let newCode = currentCode;

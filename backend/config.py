@@ -80,6 +80,7 @@ class ConnectionManager:
     def __init__(self):
         self._active_chats: Dict[str, List[WebSocket]] = {}
         self._active_laptops: Dict[str, WebSocket] = {}
+        self._user_presence: Dict[str, Dict[WebSocket, dict]] = {}
 
     @property
     def active_chats(self) -> Dict[str, List[WebSocket]]:
@@ -107,6 +108,12 @@ class ConnectionManager:
         if email not in self._active_chats:
             self._active_chats[email] = []
         self._active_chats[email].append(websocket)
+        self._user_presence.setdefault(email, {})[websocket] = {
+            "view": "chat",
+            "bot_id": None,
+            "session_id": None,
+            "visible": True,
+        }
 
     def disconnect_chat(self, email: str, websocket: WebSocket):
         if email in self._active_chats:
@@ -116,6 +123,53 @@ class ConnectionManager:
                 pass
             if not self._active_chats[email]:
                 del self._active_chats[email]
+        if email in self._user_presence:
+            self._user_presence[email].pop(websocket, None)
+            if not self._user_presence[email]:
+                del self._user_presence[email]
+
+    def set_presence(self, email: str, websocket: WebSocket, view: str = "chat", bot_id: Optional[str] = None, session_id: Optional[str] = None, visible: bool = True):
+        if email in self._user_presence and websocket in self._user_presence[email]:
+            self._user_presence[email][websocket] = {
+                "view": view,
+                "bot_id": bot_id,
+                "session_id": session_id,
+                "visible": bool(visible),
+            }
+
+    def is_user_online(self, email: str) -> bool:
+        return len(self.active_chats.get(email) or []) > 0
+
+    def is_user_viewing_bot(self, email: str, bot_id: str) -> bool:
+        active_wss = set(self.active_chats.get(email) or [])
+        pres_map = self._user_presence.get(email) or {}
+        for ws, info in list(pres_map.items()):
+            if ws not in active_wss:
+                continue
+            if info.get("visible") and info.get("view") == "bots" and info.get("bot_id") == bot_id:
+                return True
+        return False
+
+    def is_user_viewing_session(self, email: str, session_id: str) -> bool:
+        active_wss = set(self.active_chats.get(email) or [])
+        pres_map = self._user_presence.get(email) or {}
+        for ws, info in list(pres_map.items()):
+            if ws not in active_wss:
+                continue
+            if info.get("visible") and info.get("session_id") == session_id:
+                return True
+        return False
+
+    async def broadcast_to_user(self, email: str, payload: dict):
+        wss = list(self.active_chats.get(email) or [])
+        if not wss:
+            return
+        raw = json.dumps(payload)
+        for ws in wss:
+            try:
+                await ws.send_text(raw)
+            except Exception:
+                pass
 
     async def connect_laptop(self, email: str, websocket: WebSocket):
         await websocket.accept()

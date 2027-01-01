@@ -183,6 +183,7 @@ export default function ChatWorkspace({
                     onSendPrompt={isSharedReadOnly ? undefined : handleSendMessage}
                     onProceedPlan={isSharedReadOnly ? undefined : handleProceedPlan}
                     readOnly={isSharedReadOnly}
+                    showVoxKageBadge={messages.some((m) => Boolean(m.senderAgent))}
                   />
                 )}
               </div>

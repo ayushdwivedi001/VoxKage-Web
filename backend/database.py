@@ -109,15 +109,26 @@ def toggle_session_star(session_id: str, user_id: str, is_starred: bool) -> dict
     return res.data[0]
 
 # --- Messages Management ---
-def log_message(session_id: str, role: str, content: str, sender_agent: str | None = None) -> dict:
+def log_message(
+    session_id: str,
+    role: str,
+    content: str,
+    sender_agent: str | None = None,
+    thinking_steps: list | None = None,
+    thinking_duration: float | None = None,
+) -> dict:
     db = get_db()
-    data = {
+    data: dict = {
         "session_id": session_id,
         "role": role,
-        "content": content
+        "content": content,
     }
     if sender_agent:
         data["sender_agent"] = sender_agent
+    if thinking_steps is not None:
+        data["thinking_steps"] = thinking_steps
+    if thinking_duration is not None:
+        data["thinking_duration"] = round(float(thinking_duration), 2)
     res = execute_with_retry(db.table("messages").insert(data))
     if not res.data:
         raise HTTPException(status_code=500, detail="Failed to log message.")
@@ -156,6 +167,10 @@ def clone_session_for_user(source_session_id: str, source_owner_id: str, target_
             }
             if msg.get("sender_agent"):
                 row["sender_agent"] = msg["sender_agent"]
+            if msg.get("thinking_steps") is not None:
+                row["thinking_steps"] = msg["thinking_steps"]
+            if msg.get("thinking_duration") is not None:
+                row["thinking_duration"] = msg["thinking_duration"]
             rows.append(row)
         execute_with_retry(db.table("messages").insert(rows))
 
@@ -813,6 +828,280 @@ def delete_session_workspace(session_id: str) -> None:
     """Removes the session-locked workspace record when a session is deleted."""
     db = get_db()
     execute_with_retry(db.table("user_settings").delete().eq("user_id", _workspace_key(session_id)))
+
+
+# --- VoxBots & Multi-Agent Swarm Persistence ---
+
+def normalize_bot_handle(raw_name: str) -> str:
+    """Normalizes any bot name to a single leading @Handle without duplicate @ prefixes."""
+    cleaned = (raw_name or "").strip()
+    while cleaned.startswith("@"):
+        cleaned = cleaned[1:].strip()
+    # Replace internal whitespace cleanly with hyphen/single-word safe characters
+    cleaned = "-".join(cleaned.split())
+    if not cleaned:
+        return ""
+    return f"@{cleaned}"
+
+
+def derive_role_summary(instructions: str, fallback: str = "Autonomous specialist agent") -> str:
+    raw = " ".join((instructions or "").strip().split())
+    if not raw:
+        return fallback
+    first_sentence = raw.split(".")[0].strip()
+    candidate = first_sentence if len(first_sentence) >= 12 else raw
+    return candidate if len(candidate) <= 84 else candidate[:81].rstrip() + "..."
+
+
+def ensure_manager_bot(user_id: str) -> dict:
+    db = get_db()
+    res = execute_with_retry(
+        db.table("vox_bots").select("*").eq("user_id", user_id).eq("is_system", True)
+    )
+    if res.data:
+        return res.data[0]
+
+    # Check handle conflict before inserting
+    by_handle = execute_with_retry(
+        db.table("vox_bots").select("*").eq("user_id", user_id).ilike("handle", "@manager")
+    )
+    if by_handle.data:
+        row = by_handle.data[0]
+        execute_with_retry(
+            db.table("vox_bots").update({"is_system": True, "updated_at": "now()"}).eq("id", row["id"])
+        )
+        row["is_system"] = True
+        return row
+
+    data = {
+        "user_id": user_id,
+        "handle": "@Manager",
+        "role_summary": "Chief Orchestrator · Assigns & coordinates specialist bots",
+        "instructions": "Chief Orchestrator inside VoxBots responsible for breaking down user requests, evaluating existing permanent bots, hiring minimal temporary specialist bots only when needed, monitoring live task execution, and delivering verified summaries.",
+        "lifecycle": "permanent",
+        "assigned_model": None,
+        "status": "idle",
+        "max_steps": 18,
+        "todos": [],
+        "unread_count": 0,
+        "is_system": True,
+    }
+    inserted = execute_with_retry(db.table("vox_bots").insert(data))
+    if not inserted.data:
+        raise HTTPException(status_code=500, detail="Failed to initialize @Manager bot.")
+    return inserted.data[0]
+
+
+def list_user_bots(user_id: str) -> list:
+    ensure_manager_bot(user_id)
+    db = get_db()
+    res = execute_with_retry(
+        db.table("vox_bots")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("is_system", desc=True)
+        .order("created_at", desc=False)
+    )
+    return res.data or []
+
+
+def get_user_bot(user_id: str, bot_id: str) -> dict:
+    db = get_db()
+    res = execute_with_retry(
+        db.table("vox_bots").select("*").eq("id", bot_id).eq("user_id", user_id)
+    )
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Bot not found.")
+    return res.data[0]
+
+
+def get_user_bot_by_handle(user_id: str, handle: str) -> dict | None:
+    norm = normalize_bot_handle(handle)
+    if not norm:
+        return None
+    db = get_db()
+    res = execute_with_retry(
+        db.table("vox_bots").select("*").eq("user_id", user_id).ilike("handle", norm)
+    )
+    return res.data[0] if res.data else None
+
+
+def create_user_bot(
+    user_id: str,
+    raw_name: str,
+    instructions: str,
+    lifecycle: str = "permanent",
+    assigned_model: str | None = None,
+    current_mission_id: str | None = None,
+    active_session_id: str | None = None,
+    max_steps: int = 18,
+    status: str = "idle",
+) -> dict:
+    handle = normalize_bot_handle(raw_name)
+    if not handle:
+        raise HTTPException(status_code=400, detail="Bot name cannot be empty.")
+    if handle.lower() == "@manager":
+        raise HTTPException(status_code=400, detail="@Manager already exists as the built-in core orchestrator.")
+
+    existing = get_user_bot_by_handle(user_id, handle)
+    if existing:
+        raise HTTPException(status_code=409, detail=f"A bot named {handle} already exists.")
+
+    clean_instructions = (instructions or "").strip()
+    if not clean_instructions:
+        raise HTTPException(status_code=400, detail="Instructions for the bot are required.")
+
+    db = get_db()
+    data = {
+        "user_id": user_id,
+        "handle": handle,
+        "role_summary": derive_role_summary(clean_instructions),
+        "instructions": clean_instructions,
+        "lifecycle": "temporary" if lifecycle == "temporary" else "permanent",
+        "assigned_model": assigned_model.strip() if isinstance(assigned_model, str) and assigned_model.strip() else None,
+        "status": status,
+        "current_mission_id": current_mission_id,
+        "active_session_id": active_session_id,
+        "step_count": 0,
+        "max_steps": max(5, min(int(max_steps or 18), 20)),
+        "todos": [],
+        "unread_count": 0,
+        "is_system": False,
+    }
+    res = execute_with_retry(db.table("vox_bots").insert(data))
+    if not res.data:
+        raise HTTPException(status_code=500, detail="Failed to create bot.")
+    return res.data[0]
+
+
+def update_user_bot(user_id: str, bot_id: str, fields: dict) -> dict:
+    existing = get_user_bot(user_id, bot_id)
+    update_data = dict(fields)
+    if "handle" in update_data and update_data["handle"] is not None:
+        if existing.get("is_system"):
+            update_data.pop("handle", None)
+        else:
+            norm = normalize_bot_handle(update_data["handle"])
+            if not norm or norm.lower() == "@manager":
+                raise HTTPException(status_code=400, detail="Invalid bot handle.")
+            conflict = get_user_bot_by_handle(user_id, norm)
+            if conflict and conflict["id"] != bot_id:
+                raise HTTPException(status_code=409, detail=f"A bot named {norm} already exists.")
+            update_data["handle"] = norm
+
+    if "instructions" in update_data and update_data["instructions"] is not None:
+        clean_inst = str(update_data["instructions"]).strip()
+        update_data["instructions"] = clean_inst
+        if not existing.get("is_system"):
+            update_data["role_summary"] = derive_role_summary(clean_inst)
+
+    update_data["updated_at"] = "now()"
+    db = get_db()
+    res = execute_with_retry(
+        db.table("vox_bots").update(update_data).eq("id", bot_id).eq("user_id", user_id)
+    )
+    if not res.data:
+        raise HTTPException(status_code=404, detail="Bot update failed.")
+    return res.data[0]
+
+
+def delete_user_bot(user_id: str, bot_id: str) -> dict:
+    existing = get_user_bot(user_id, bot_id)
+    if existing.get("is_system"):
+        raise HTTPException(status_code=403, detail="@Manager is permanent and cannot be deleted.")
+    db = get_db()
+    execute_with_retry(db.table("vox_bots").delete().eq("id", bot_id).eq("user_id", user_id))
+    return {"status": "deleted", "bot_id": bot_id, "handle": existing.get("handle")}
+
+
+def cleanup_mission_temporary_bots(user_id: str, mission_id: str) -> dict:
+    """Deletes temporary bots tied to a completed mission and frees permanent workers."""
+    db = get_db()
+    temp_res = execute_with_retry(
+        db.table("vox_bots")
+        .select("id, handle")
+        .eq("user_id", user_id)
+        .eq("current_mission_id", mission_id)
+        .eq("lifecycle", "temporary")
+    )
+    deleted_handles = [r["handle"] for r in (temp_res.data or [])]
+    if temp_res.data:
+        execute_with_retry(
+            db.table("vox_bots")
+            .delete()
+            .eq("user_id", user_id)
+            .eq("current_mission_id", mission_id)
+            .eq("lifecycle", "temporary")
+        )
+
+    # Free any permanent workers assigned to this mission (except @Manager which caller resets cleanly)
+    execute_with_retry(
+        db.table("vox_bots")
+        .update({
+            "status": "idle",
+            "current_mission_id": None,
+            "step_count": 0,
+            "updated_at": "now()",
+        })
+        .eq("user_id", user_id)
+        .eq("current_mission_id", mission_id)
+        .eq("lifecycle", "permanent")
+    )
+    return {"deleted_handles": deleted_handles}
+
+
+def create_agent_mission(
+    user_id: str,
+    origin_session_id: str,
+    goal: str,
+    user_selected_model: str = "Auto Free",
+    user_selected_variant: str = "Max",
+    max_exchanges: int = 20,
+) -> dict:
+    db = get_db()
+    data = {
+        "user_id": user_id,
+        "origin_session_id": origin_session_id,
+        "goal": goal,
+        "status": "planning",
+        "user_selected_model": user_selected_model or "Auto Free",
+        "user_selected_variant": user_selected_variant or "Max",
+        "exchange_count": 0,
+        "max_exchanges": max(5, min(int(max_exchanges or 20), 20)),
+        "worker_handles": [],
+        "worker_results": {},
+    }
+    res = execute_with_retry(db.table("agent_missions").insert(data))
+    if not res.data:
+        raise HTTPException(status_code=500, detail="Failed to create agent mission.")
+    return res.data[0]
+
+
+def get_agent_mission(mission_id: str) -> dict | None:
+    db = get_db()
+    res = execute_with_retry(db.table("agent_missions").select("*").eq("id", mission_id))
+    return res.data[0] if res.data else None
+
+
+def list_active_user_missions(user_id: str) -> list:
+    db = get_db()
+    res = execute_with_retry(
+        db.table("agent_missions")
+        .select("*")
+        .eq("user_id", user_id)
+        .in_("status", ["planning", "running", "synthesizing"])
+        .order("created_at", desc=True)
+    )
+    return res.data or []
+
+
+def update_agent_mission(mission_id: str, fields: dict) -> dict | None:
+    db = get_db()
+    res = execute_with_retry(
+        db.table("agent_missions").update(fields).eq("id", mission_id)
+    )
+    return res.data[0] if res.data else None
+
 
 
 
