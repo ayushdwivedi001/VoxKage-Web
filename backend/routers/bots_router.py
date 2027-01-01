@@ -4,7 +4,6 @@ from fastapi import APIRouter, Depends, HTTPException
 from auth import get_current_user
 from config import manager
 from database import (
-    cleanup_mission_temporary_bots,
     create_agent_mission,
     create_session,
     create_user_bot,
@@ -17,7 +16,6 @@ from database import (
     list_user_bots,
     log_message,
     mark_session_has_manager,
-    update_agent_mission,
     update_user_bot,
 )
 from models_schemas import (
@@ -28,6 +26,7 @@ from models_schemas import (
 )
 from swarm_orchestrator import (
     ACTIVE_MISSION_TASKS,
+    cancel_active_missions,
     run_direct_bot_reply,
     run_manager_mission_orchestrator,
 )
@@ -186,17 +185,12 @@ async def cancel_manager_mission_endpoint(mission_id: str, user: str = Depends(g
     if not mission or mission.get("user_id") != user:
         raise HTTPException(status_code=404, detail="Mission not found.")
 
-    tasks = ACTIVE_MISSION_TASKS.pop(mission_id, [])
-    for t in tasks:
-        if not t.done():
-            t.cancel()
-
-    await asyncio.to_thread(cleanup_mission_temporary_bots, user, mission_id)
-    mgr = await asyncio.to_thread(ensure_manager_bot, user)
-    await asyncio.to_thread(update_user_bot, user, mgr["id"], {"status": "idle", "current_mission_id": None, "step_count": 0})
-    await asyncio.to_thread(update_agent_mission, mission_id, {"status": "failed"})
-    await _sync_bots_ws(user)
-    return {"status": "cancelled", "mission_id": mission_id}
+    result = await cancel_active_missions(user, mission_id=mission_id)
+    return {
+        "status": "cancelled",
+        "mission_id": mission_id,
+        "deleted_temporary_bots": result.get("deleted_temporary_bots", []),
+    }
 
 
 @router.post("/bots/{bot_id}/message")
@@ -210,14 +204,8 @@ async def message_bot_endpoint(
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
     bot = await asyncio.to_thread(get_user_bot, user, bot_id)
-    if bot.get("status") == "working":
-        raise HTTPException(
-            status_code=409,
-            detail=f"{bot['handle']} is currently busy working on an assigned task. Ask @Manager for live status updates.",
-        )
-
     if bot.get("is_system"):
-        # Route @Manager messages through start_manager_mission_endpoint cleanly
+        # Route @Manager messages through start_manager_mission_endpoint (even while workers are active so sir can check status or cancel)
         mission_req = StartManagerMissionRequest(
             origin_session_id=bot.get("active_session_id"),
             message=query,
@@ -228,6 +216,12 @@ async def message_bot_endpoint(
             source="bots",
         )
         return await start_manager_mission_endpoint(mission_req, user=user)
+
+    if bot.get("status") == "working":
+        raise HTTPException(
+            status_code=409,
+            detail=f"{bot['handle']} is currently busy working on an assigned task. Ask @Manager for live status updates.",
+        )
 
     if not bot.get("active_session_id"):
         sess = await asyncio.to_thread(create_session, user, f"{bot['handle']} Direct Chat", bot["handle"])

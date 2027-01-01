@@ -604,13 +604,13 @@ TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "ask_manager",
-            "description": "Send a direct question to @Manager (inside VoxBots) and receive @Manager's authentic reply about active tasks, worker bot findings, or availability.",
+            "description": "Send a direct question, status check, cancellation order, or full task/research assignment to @Manager (inside VoxBots). When given a work/research/chart/build task, @Manager visibly evaluates permanent bots, spins up temporary specialists if needed, and runs the mission live in chat.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "question": {
                         "type": "string",
-                        "description": "Concise question for @Manager (e.g. 'Are you currently busy with any tasks, and what is @Deals working on?')."
+                        "description": "Clear question, cancellation order, or complete task assignment for @Manager."
                     }
                 },
                 "required": ["question"]

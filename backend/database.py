@@ -1050,6 +1050,40 @@ def cleanup_mission_temporary_bots(user_id: str, mission_id: str) -> dict:
     return {"deleted_handles": deleted_handles}
 
 
+def cleanup_all_user_temporary_bots(user_id: str, reset_permanent: bool = True) -> dict:
+    """Deletes all temporary bots owned by user_id and optionally resets permanent workers & @Manager to idle."""
+    db = get_db()
+    temp_res = execute_with_retry(
+        db.table("vox_bots")
+        .select("id, handle")
+        .eq("user_id", user_id)
+        .eq("lifecycle", "temporary")
+    )
+    deleted_handles = [r["handle"] for r in (temp_res.data or [])]
+    if temp_res.data:
+        execute_with_retry(
+            db.table("vox_bots")
+            .delete()
+            .eq("user_id", user_id)
+            .eq("lifecycle", "temporary")
+        )
+
+    if reset_permanent:
+        execute_with_retry(
+            db.table("vox_bots")
+            .update({
+                "status": "idle",
+                "current_mission_id": None,
+                "step_count": 0,
+                "todos": [],
+                "updated_at": "now()",
+            })
+            .eq("user_id", user_id)
+            .eq("lifecycle", "permanent")
+        )
+    return {"deleted_handles": deleted_handles}
+
+
 def create_agent_mission(
     user_id: str,
     origin_session_id: str,
