@@ -25,7 +25,13 @@ import BotSessionsDrawer, { BotSessionRecord } from "@/components/BotSessionsDra
 import BotEditorModal from "@/components/BotEditorModal";
 import { ModelOption } from "@/components/MoreModelsModal";
 import { Attachment } from "@/components/MessageAttachmentsRow";
-import { applyBotSocketEventToMessages, BotSocketEvent, mapDbMessageToUi, Message } from "@/lib/chatHelpers";
+import {
+  applyBotSocketEventToMessages,
+  BotSocketEvent,
+  mapDbMessageToUi,
+  mergeActiveStreamIntoMessages,
+  Message,
+} from "@/lib/chatHelpers";
 import { TaskItem } from "@/components/TaskListWidget";
 import {
   createBotApi,
@@ -91,6 +97,8 @@ interface VoxBotsWorkspaceProps {
   onToggleSessionStar: (sessionId: string, starred: boolean) => void;
   onRenameSession: (sessionId: string, newName: string) => void;
   onDeleteSession: (sessionId: string) => void;
+  allSessions?: BotSessionRecord[];
+  onRefreshSessions?: () => void;
   sessionArtifacts?: Array<{
     name: string;
     type: string;
@@ -153,6 +161,8 @@ export default function VoxBotsWorkspace({
   onToggleSessionStar,
   onRenameSession,
   onDeleteSession,
+  allSessions = [],
+  onRefreshSessions,
   sessionArtifacts = [],
   onSetShowArtifactsPanel,
   onSetJumpToLine,
@@ -172,9 +182,12 @@ export default function VoxBotsWorkspace({
   const [activePopupBotId, setActivePopupBotId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  // Per-worker session history store so inspecting custom/temporary bots works live
+  // Per-worker session history store & active selected session per custom permanent bot
   const [workerMessagesMap, setWorkerMessagesMap] = useState<Record<string, Message[]>>({});
   const [loadingWorkerSessionId, setLoadingWorkerSessionId] = useState<string | null>(null);
+  const [selectedWorkerSessionByBotId, setSelectedWorkerSessionByBotId] = useState<
+    Record<string, string | null>
+  >({});
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -183,6 +196,14 @@ export default function VoxBotsWorkspace({
     () => allBots.find((b) => b.id === selectedBotId) || null,
     [allBots, selectedBotId]
   );
+
+  const currentWorkerSid = useMemo(() => {
+    if (!selectedBot || selectedBot.isSystem) return null;
+    if (Object.prototype.hasOwnProperty.call(selectedWorkerSessionByBotId, selectedBot.id)) {
+      return selectedWorkerSessionByBotId[selectedBot.id] ?? null;
+    }
+    return selectedBot.active_session_id || null;
+  }, [selectedBot, selectedWorkerSessionByBotId]);
 
   // Sync live WS streaming & message updates for inspected non-Manager worker sessions
   useEffect(() => {
@@ -198,9 +219,8 @@ export default function VoxBotsWorkspace({
 
   const selectedUnread = selectedBot?.unread_count || 0;
   const selectedIsSystem = Boolean(selectedBot?.isSystem);
-  const selectedActiveSid = selectedBot?.active_session_id || null;
 
-  // Auto-load messages and clear unread badge when opening a bot room
+  // Auto-load messages and clear unread badge when opening a bot room or switching worker sessions
   useEffect(() => {
     if (!selectedBotId) return;
     if (selectedUnread > 0) {
@@ -209,20 +229,29 @@ export default function VoxBotsWorkspace({
         .catch(() => {});
     }
 
-    if (!selectedIsSystem && selectedActiveSid) {
-      const targetSid = selectedActiveSid;
+    if (!selectedIsSystem && currentWorkerSid) {
+      const targetSid = currentWorkerSid;
       let cancelled = false;
       queueMicrotask(() => {
         if (!cancelled) setLoadingWorkerSessionId(targetSid);
       });
       fetchSessionMessages(targetSid)
-        .then(({ messages: history }) => {
+        .then(({ messages: history, activeStream }) => {
           if (cancelled) return;
-          const mapped: Message[] = history.map(mapDbMessageToUi);
+          const mapped: Message[] = mergeActiveStreamIntoMessages(
+            history.map(mapDbMessageToUi),
+            activeStream
+          );
           setWorkerMessagesMap((prev) => ({ ...prev, [targetSid]: mapped }));
         })
         .catch((err) => {
           console.warn("Failed to load worker session:", err);
+          if (!cancelled && selectedBotId) {
+            setSelectedWorkerSessionByBotId((prev) => ({
+              ...prev,
+              [selectedBotId]: null,
+            }));
+          }
         })
         .finally(() => {
           if (!cancelled) setLoadingWorkerSessionId((curr) => (curr === targetSid ? null : curr));
@@ -231,7 +260,7 @@ export default function VoxBotsWorkspace({
         cancelled = true;
       };
     }
-  }, [selectedBotId, selectedUnread, selectedIsSystem, selectedActiveSid]);
+  }, [selectedBotId, selectedUnread, selectedIsSystem, currentWorkerSid]);
 
   const filteredBots = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -289,7 +318,8 @@ export default function VoxBotsWorkspace({
     const trimmed = text.trim();
     if (!trimmed) return;
 
-    const targetSid = selectedBot.active_session_id;
+    const targetSid = currentWorkerSid;
+    const tempPendingKey = targetSid || `__pending_${selectedBot.id}`;
     const optimisticUser: Message = {
       id: `user-${Date.now()}`,
       role: "user",
@@ -313,58 +343,107 @@ export default function VoxBotsWorkspace({
       ],
     };
 
-    if (targetSid) {
-      setWorkerMessagesMap((prev) => ({
-        ...prev,
-        [targetSid]: [...(prev[targetSid] || []), optimisticUser, optimisticThinking],
-      }));
-      scrollToBottom();
-    }
+    setWorkerMessagesMap((prev) => ({
+      ...prev,
+      [tempPendingKey]: [...(prev[tempPendingKey] || []), optimisticUser, optimisticThinking],
+    }));
+    scrollToBottom();
 
     try {
       const res = await sendBotDirectMessageApi(selectedBot.id, {
         message: trimmed,
+        session_id: targetSid,
+        new_chat: !targetSid,
         model: selectedBot.assigned_model || selectedModel,
         variant: selectedVariant,
         attachments,
       });
       await refreshBotsStore();
+      onRefreshSessions?.();
       const resolvedSid = res?.session_id || targetSid;
-      if (!targetSid && resolvedSid) {
-        setWorkerMessagesMap((prev) => ({
+      if (resolvedSid) {
+        setSelectedWorkerSessionByBotId((prev) => ({
           ...prev,
-          [resolvedSid]: [optimisticUser, optimisticThinking],
+          [selectedBot.id]: resolvedSid,
         }));
+        if (!targetSid) {
+          setWorkerMessagesMap((prev) => {
+            const copy = { ...prev };
+            const pendingMsgs = copy[tempPendingKey] || [optimisticUser, optimisticThinking];
+            delete copy[tempPendingKey];
+            copy[resolvedSid] = [...(copy[resolvedSid] || []), ...pendingMsgs];
+            return copy;
+          });
+        }
       }
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : "Failed to message bot.";
-      if (targetSid) {
-        setWorkerMessagesMap((prev) => ({
-          ...prev,
-          [targetSid]: [
-            ...(prev[targetSid] || []).filter((m) => m.id !== optimisticThinking.id),
-            {
-              id: `err-${Date.now()}`,
-              role: "assistant",
-              senderAgent: selectedBot.handle,
-              content: `[Notice: ${errMsg}]`,
-              status: "completed",
-            },
-          ],
-        }));
-      }
+      setWorkerMessagesMap((prev) => ({
+        ...prev,
+        [tempPendingKey]: [
+          ...(prev[tempPendingKey] || []).filter((m) => m.id !== optimisticThinking.id),
+          {
+            id: `err-${Date.now()}`,
+            role: "assistant",
+            senderAgent: selectedBot.handle,
+            content: `[Notice: ${errMsg}]`,
+            status: "completed",
+          },
+        ],
+      }));
     }
   };
 
   const isManagerSelected = Boolean(selectedBot?.isSystem);
+  const isPermanentBotSelected = Boolean(selectedBot && selectedBot.lifecycle === "permanent");
   const completedTodosCount = selectedBot
     ? selectedBot.todos.filter((t) => t.status === "completed").length
     : 0;
 
   const activeWorkerMessages: Message[] = useMemo(() => {
-    if (!selectedBot || selectedBot.isSystem || !selectedBot.active_session_id) return [];
-    return workerMessagesMap[selectedBot.active_session_id] || [];
-  }, [selectedBot, workerMessagesMap]);
+    if (!selectedBot || selectedBot.isSystem) return [];
+    const lookupKey = currentWorkerSid || `__pending_${selectedBot.id}`;
+    return workerMessagesMap[lookupKey] || [];
+  }, [selectedBot, currentWorkerSid, workerMessagesMap]);
+
+  const customBotVisibleSessions = useMemo(() => {
+    if (!selectedBot || selectedBot.isSystem) return [];
+    return allSessions.filter(
+      (s) =>
+        !s.is_scheduled &&
+        (s.bot_id === selectedBot.handle ||
+          (!s.bot_id &&
+            Array.isArray(s.participating_bots) &&
+            s.participating_bots.includes(selectedBot.handle)))
+    );
+  }, [allSessions, selectedBot]);
+
+  const handleSelectCustomWorkerSession = (sessionId: string) => {
+    if (!selectedBot || selectedBot.isSystem) return;
+    setSelectedWorkerSessionByBotId((prev) => ({
+      ...prev,
+      [selectedBot.id]: sessionId,
+    }));
+  };
+
+  const handleCreateNewCustomWorkerChat = () => {
+    if (!selectedBot || selectedBot.isSystem) return;
+    setSelectedWorkerSessionByBotId((prev) => ({
+      ...prev,
+      [selectedBot.id]: null,
+    }));
+  };
+
+  const handleDeleteCustomWorkerSession = async (sessionId: string) => {
+    if (selectedBot && !selectedBot.isSystem && currentWorkerSid === sessionId) {
+      setSelectedWorkerSessionByBotId((prev) => ({
+        ...prev,
+        [selectedBot.id]: null,
+      }));
+    }
+    await onDeleteSession(sessionId);
+    await refreshBotsStore();
+  };
 
   const isWorkerBusy = Boolean(selectedBot && !selectedBot.isSystem && selectedBot.status === "working");
   const isSelectedManagerWorking = Boolean(selectedBot?.isSystem && (managerIsStreaming || selectedBot.status === "working"));
@@ -761,7 +840,7 @@ export default function VoxBotsWorkspace({
                   </span>
                 </button>
 
-                {isManagerSelected && (
+                {isPermanentBotSelected && (
                   <button
                     type="button"
                     onClick={() => {
@@ -853,7 +932,7 @@ export default function VoxBotsWorkspace({
                         <div ref={messagesEndRef} />
                       </div>
                     )
-                  ) : loadingWorkerSessionId === selectedBot.active_session_id ? (
+                  ) : currentWorkerSid && loadingWorkerSessionId === currentWorkerSid ? (
                     <div className="max-w-3xl w-full mx-auto flex flex-col gap-6 pt-4 animate-pulse select-none">
                       <div className="flex gap-3 items-start w-full">
                         <div className="w-7 h-7 rounded-full bg-zinc-800/50 [.light_&]:bg-[#C3C2B7]/60 flex-shrink-0" />
@@ -886,7 +965,7 @@ export default function VoxBotsWorkspace({
                             </div>
                           ) : (
                             <AssistantResponseBubble
-                              sessionId={selectedBot.active_session_id || null}
+                              sessionId={currentWorkerSid}
                               msg={msg}
                               setActiveFile={setManagerActiveFile || (() => {})}
                               onScrollToBottom={scrollToBottom}
@@ -1056,19 +1135,29 @@ export default function VoxBotsWorkspace({
                 </>
               )}
 
-              {/* Responsive Right-Side Sessions Drawer for @Manager */}
-              {isManagerSelected && (
+              {/* Responsive Right-Side Sessions Drawer for @Manager & All Permanent Bots */}
+              {isPermanentBotSelected && (
                 <BotSessionsDrawer
                   isOpen={showSessionsDrawer}
                   onClose={() => setShowSessionsDrawer(false)}
                   botHandle={selectedBot.handle}
-                  sessions={managerSessions}
-                  activeSessionId={managerSessionId}
-                  onSelectSession={onSelectManagerSession}
-                  onCreateNewChat={onCreateNewManagerChat}
+                  sessions={isManagerSelected ? managerSessions : customBotVisibleSessions}
+                  activeSessionId={isManagerSelected ? managerSessionId : currentWorkerSid}
+                  onSelectSession={
+                    isManagerSelected
+                      ? onSelectManagerSession
+                      : handleSelectCustomWorkerSession
+                  }
+                  onCreateNewChat={
+                    isManagerSelected
+                      ? onCreateNewManagerChat
+                      : handleCreateNewCustomWorkerChat
+                  }
                   onToggleStar={onToggleSessionStar}
                   onRenameSession={onRenameSession}
-                  onDeleteSession={onDeleteSession}
+                  onDeleteSession={
+                    isManagerSelected ? onDeleteSession : handleDeleteCustomWorkerSession
+                  }
                 />
               )}
             </div>

@@ -259,7 +259,9 @@ export async function fetchSessionMessages(sessionId: string) {
   return {
     messages: res.messages || [],
     workspaceFiles: res.workspace_files || {},
-    contextPercent: res.context_percent || 0
+    contextPercent: res.context_percent || 0,
+    activeStream: res.active_stream || null,
+    session: res.session || null,
   };
 }
 
@@ -629,14 +631,7 @@ export async function markBotReadApi(botId: string) {
   return apiRequest(`/bots/${encodeURIComponent(botId)}/read`, "POST", {});
 }
 
-export async function dispatchManagerMissionApi(payload: {
-  origin_session_id?: string | null;
-  message: string;
-  model?: string;
-  variant?: string;
-  attachments?: any[];
-  source?: "home" | "bots";
-}) {
+function formatClientTimeString(): string {
   const options: Intl.DateTimeFormatOptions = {
     weekday: "long",
     year: "numeric",
@@ -647,11 +642,20 @@ export async function dispatchManagerMissionApi(payload: {
     second: "2-digit",
     hour12: true,
   };
-  const clientTime = new Intl.DateTimeFormat("en-US", options).format(new Date()).replace(" at ", ", ");
+  return new Intl.DateTimeFormat("en-US", options).format(new Date()).replace(" at ", ", ");
+}
 
+export async function dispatchManagerMissionApi(payload: {
+  origin_session_id?: string | null;
+  message: string;
+  model?: string;
+  variant?: string;
+  attachments?: any[];
+  source?: "home" | "bots";
+}) {
   return apiRequest("/bots/mission/start", "POST", {
     ...payload,
-    client_time: clientTime,
+    client_time: formatClientTimeString(),
   });
 }
 
@@ -663,26 +667,53 @@ export async function sendBotDirectMessageApi(
   botId: string,
   payload: {
     message: string;
+    session_id?: string | null;
+    new_chat?: boolean;
     model?: string | null;
     variant?: string;
     attachments?: any[];
   }
 ) {
-  const options: Intl.DateTimeFormatOptions = {
-    weekday: "long",
-    year: "numeric",
-    month: "long",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: true,
-  };
-  const clientTime = new Intl.DateTimeFormat("en-US", options).format(new Date()).replace(" at ", ", ");
   return apiRequest(`/bots/${encodeURIComponent(botId)}/message`, "POST", {
     ...payload,
-    client_time: clientTime,
+    client_time: formatClientTimeString(),
   });
+}
+
+export async function dispatchBotMentionApi(payload: {
+  origin_session_id?: string | null;
+  target_handles: string[];
+  message: string;
+  model?: string;
+  variant?: string;
+  attachments?: any[];
+}) {
+  return apiRequest("/bots/mention/dispatch", "POST", {
+    ...payload,
+    client_time: formatClientTimeString(),
+  });
+}
+
+export async function startVoxKageBackgroundRunApi(
+  sessionId: string,
+  payload: {
+    message: string;
+    attachments?: any[];
+    model?: string;
+    variant?: string;
+    plan_mode?: boolean;
+    editing_file?: string | null;
+    skip_user_log?: boolean;
+  }
+) {
+  return apiRequest(`/sessions/${encodeURIComponent(sessionId)}/run`, "POST", {
+    ...payload,
+    client_time: formatClientTimeString(),
+  });
+}
+
+export async function cancelVoxKageRunApi(sessionId: string) {
+  return apiRequest(`/sessions/${encodeURIComponent(sessionId)}/cancel`, "POST", {});
 }
 
 

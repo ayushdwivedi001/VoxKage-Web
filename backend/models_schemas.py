@@ -147,10 +147,33 @@ class StartManagerMissionRequest(BaseModel):
 
 class DirectBotMessageRequest(BaseModel):
     message: str
+    session_id: Optional[str] = None
+    new_chat: Optional[bool] = False
     model: Optional[str] = None
     variant: Optional[str] = "Max"
     attachments: Optional[List[dict]] = []
     client_time: Optional[str] = None
+
+
+class DispatchMentionRequest(BaseModel):
+    origin_session_id: Optional[str] = None
+    target_handles: List[str]
+    message: str
+    model: Optional[str] = "Auto Free"
+    variant: Optional[str] = "Max"
+    attachments: Optional[List[dict]] = []
+    client_time: Optional[str] = None
+
+
+class RunSessionBackgroundRequest(BaseModel):
+    message: str
+    attachments: Optional[List[dict]] = []
+    model: Optional[str] = "kilo-auto/free"
+    variant: Optional[str] = "Max"
+    client_time: Optional[str] = None
+    plan_mode: Optional[bool] = False
+    editing_file: Optional[str] = None
+    skip_user_log: Optional[bool] = False
 
 
 

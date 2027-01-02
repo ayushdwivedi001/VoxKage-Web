@@ -1168,6 +1168,14 @@ async def execute_tool_call_v2(
                             await s.send_text(json.dumps({"type": "rename", "name": title}))
                         except:
                             pass
+                    try:
+                        await manager_ref.broadcast_to_user(user_id, {
+                            "type": "rename",
+                            "session_id": session_id,
+                            "name": title,
+                        })
+                    except Exception:
+                        pass
                 if client_websocket:
                     try:
                         await client_websocket.send_text(json.dumps({"type": "rename", "name": title}))

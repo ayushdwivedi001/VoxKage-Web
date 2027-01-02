@@ -32,6 +32,7 @@ import {
   BotSocketEvent,
   computeSessionFiles,
   mapDbMessageToUi,
+  mergeActiveStreamIntoMessages,
   mergeWorkspaceFiles,
   Message,
   WorkspaceFileEntry,
@@ -419,8 +420,12 @@ export default function Home() {
     setBotIsChatActive(true);
     setBotIsSessionLoading(true);
     try {
-      const { messages: history, workspaceFiles: loadedWs } = await fetchSessionMessages(sessionId);
-      const mapped: Message[] = history.map(mapDbMessageToUi);
+      const { messages: history, workspaceFiles: loadedWs, activeStream } =
+        await fetchSessionMessages(sessionId);
+      const mapped: Message[] = mergeActiveStreamIntoMessages(
+        history.map(mapDbMessageToUi),
+        activeStream
+      );
       setBotMessages(mapped);
       setBotWorkspaceFiles(loadedWs || {});
     } catch (e) {
@@ -467,7 +472,11 @@ export default function Home() {
   };
 
   const managerVisibleSessions = chatSessions.sessionsList.filter(
-    (s) => !s.is_scheduled && (s.bot_id === "@Manager" || s.has_manager)
+    (s) =>
+      !s.is_scheduled &&
+      (s.bot_id === "@Manager" ||
+        s.has_manager ||
+        (Array.isArray(s.participating_bots) && s.participating_bots.includes("@Manager")))
   );
 
   // Live mirrors for persistent user-level WebSocket listener & presence tracking
@@ -557,6 +566,7 @@ export default function Home() {
               data.type === "bot_stream_start" ||
               data.type === "bot_thinking_step" ||
               data.type === "bot_stream_delta" ||
+              data.type === "bot_stream_reset" ||
               data.type === "bot_stream_done" ||
               data.type === "bot_message_appended" ||
               data.type === "hud_log")
@@ -565,9 +575,46 @@ export default function Home() {
 
             if (data.session_id === liveRefs.current.currentSessionId) {
               chatSessions.setMessages((prev) => applyBotSocketEventToMessages(prev, data));
+              if (data.type === "bot_stream_done" && !data.sender_agent) {
+                agentCompletion.setIsStreaming(false);
+                fetchSessions().then((s) => chatSessions.setSessionsList(s)).catch(() => {});
+              }
             }
             if (data.session_id === liveRefs.current.botSessionId) {
               setBotMessages((prev) => applyBotSocketEventToMessages(prev, data));
+              if (data.type === "bot_stream_done" && data.sender_agent === "@Manager") {
+                botAgentCompletion.setIsStreaming(false);
+                fetchSessions().then((s) => chatSessions.setSessionsList(s)).catch(() => {});
+              }
+            }
+            return;
+          }
+          if (data.type === "rename" && data.session_id && data.name) {
+            const renamedSid = String(data.session_id);
+            const newName = String(data.name);
+            chatSessions.setSessionsList((prev) =>
+              prev.map((s) => (s.id === renamedSid ? { ...s, name: newName } : s))
+            );
+            if (renamedSid === liveRefs.current.currentSessionId) {
+              chatSessions.setChatTitle(newName);
+            }
+            if (renamedSid === liveRefs.current.botSessionId) {
+              setBotChatTitle(newName);
+            }
+            if (typeof window !== "undefined") {
+              try {
+                localStorage.setItem(`voxkage_title_${renamedSid}`, newName);
+              } catch {}
+            }
+            return;
+          }
+          if (data.type === "workspace_updated" && data.session_id && data.workspace_files) {
+            const wsSid = String(data.session_id);
+            if (wsSid === liveRefs.current.currentSessionId) {
+              chatSessions.setWorkspaceFiles(data.workspace_files);
+            }
+            if (wsSid === liveRefs.current.botSessionId) {
+              setBotWorkspaceFiles(data.workspace_files);
             }
             return;
           }
@@ -1208,6 +1255,12 @@ export default function Home() {
               onToggleSessionStar={chatSessions.handleToggleStar}
               onRenameSession={handleRenameBotSession}
               onDeleteSession={handleDeleteBotSession}
+              allSessions={chatSessions.sessionsList}
+              onRefreshSessions={() =>
+                fetchSessions()
+                  .then((s) => chatSessions.setSessionsList(s))
+                  .catch(() => {})
+              }
               sessionArtifacts={botSessionArtifacts}
               onSetShowArtifactsPanel={setShowArtifactsPanel}
               onSetJumpToLine={setJumpToLine}

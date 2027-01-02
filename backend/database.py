@@ -54,6 +54,7 @@ def create_session(user_id: str, name: str = "New Chat", bot_id: str | None = No
         "user_id": user_id,
         "bot_id": clean_bot_id,
         "has_manager": bool(clean_bot_id and clean_bot_id.lstrip("@").lower() == "manager"),
+        "participating_bots": [],
     }
     res = execute_with_retry(db.table("sessions").insert(data))
     if not res.data:
@@ -72,6 +73,57 @@ def mark_session_has_manager(session_id: str, user_id: str) -> None:
         )
     except Exception as e:
         print(f"[-] Warning: Failed to mark session {session_id} has_manager: {e}")
+
+
+def mark_session_participant(session_id: str, user_id: str, bot_handle: str) -> None:
+    """Adds a non-Manager bot handle to sessions.participating_bots cleanly."""
+    clean_h = normalize_bot_handle(bot_handle)
+    if not clean_h or clean_h.lower() == "@manager":
+        return
+    try:
+        sess = get_session(session_id, user_id)
+        existing = list(sess.get("participating_bots") or [])
+        if clean_h not in existing:
+            existing.append(clean_h)
+            db = get_db()
+            execute_with_retry(
+                db.table("sessions")
+                .update({"participating_bots": existing})
+                .eq("id", session_id)
+                .eq("user_id", user_id)
+            )
+    except Exception as e:
+        print(f"[-] Warning: Failed to mark session participant {clean_h}: {e}")
+
+
+def increment_session_exchange_count(session_id: str, user_id: str) -> int:
+    try:
+        sess = get_session(session_id, user_id)
+        new_count = int(sess.get("agent_exchange_count") or 0) + 1
+        db = get_db()
+        execute_with_retry(
+            db.table("sessions")
+            .update({"agent_exchange_count": new_count})
+            .eq("id", session_id)
+            .eq("user_id", user_id)
+        )
+        return new_count
+    except Exception as e:
+        print(f"[-] Warning: Failed to increment session exchange count: {e}")
+        return 1
+
+
+def reset_session_exchange_count(session_id: str, user_id: str) -> None:
+    try:
+        db = get_db()
+        execute_with_retry(
+            db.table("sessions")
+            .update({"agent_exchange_count": 0})
+            .eq("id", session_id)
+            .eq("user_id", user_id)
+        )
+    except Exception:
+        pass
 
 def list_sessions(user_id: str) -> list:
     db = get_db()
@@ -94,6 +146,16 @@ def update_session_name(session_id: str, user_id: str, name: str) -> dict:
 
 def delete_session(session_id: str, user_id: str) -> dict:
     db = get_db()
+    # Clear dangling active_session_id references on any VoxBots before deleting the session row
+    try:
+        execute_with_retry(
+            db.table("vox_bots")
+            .update({"active_session_id": None})
+            .eq("user_id", user_id)
+            .eq("active_session_id", session_id)
+        )
+    except Exception as e:
+        print(f"[-] Warning: Failed to clear active_session_id on bots for deleted session {session_id}: {e}")
     res = execute_with_retry(db.table("sessions").delete().eq("id", session_id).eq("user_id", user_id))
     try:
         delete_session_workspace(session_id)
@@ -1003,6 +1065,28 @@ def update_user_bot(user_id: str, bot_id: str, fields: dict) -> dict:
     if not res.data:
         raise HTTPException(status_code=404, detail="Bot update failed.")
     return res.data[0]
+
+
+def ensure_bot_active_session(user_id: str, bot: dict, default_title: str | None = None) -> str:
+    """Validates bot['active_session_id'] exists in sessions; creates and links a new session if missing or deleted."""
+    sid = bot.get("active_session_id")
+    if sid:
+        try:
+            db = get_db()
+            res = execute_with_retry(
+                db.table("sessions").select("id").eq("id", sid).eq("user_id", user_id)
+            )
+            if res.data:
+                return sid
+        except Exception:
+            pass
+    handle = bot.get("handle") or "@Bot"
+    title = default_title or f"{handle} Workspace"
+    sess = create_session(user_id, title, handle)
+    new_sid = sess["id"]
+    update_user_bot(user_id, bot["id"], {"active_session_id": new_sid})
+    bot["active_session_id"] = new_sid
+    return new_sid
 
 
 def delete_user_bot(user_id: str, bot_id: str) -> dict:

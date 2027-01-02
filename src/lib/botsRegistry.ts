@@ -172,6 +172,10 @@ function getBotsSnapshot(): string {
   return serializedBotsSnapshot;
 }
 
+export function getBotsListSnapshot(): VoxBot[] {
+  return inMemoryBots;
+}
+
 const SERVER_DEFAULT_SNAPSHOT = JSON.stringify([DEFAULT_MANAGER_BOT]);
 function getBotsServerSnapshot(): string {
   return SERVER_DEFAULT_SNAPSHOT;

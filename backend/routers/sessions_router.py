@@ -20,7 +20,7 @@ from database import (
 from config import calculate_context_percent, manager
 from models_schemas import (
     PreparePayloadRequest, ExecuteToolsRequest, LogAssistantResponseRequest,
-    EditMessageRequest, FeedbackRequest
+    EditMessageRequest, FeedbackRequest, RunSessionBackgroundRequest
 )
 
 router = APIRouter(tags=["sessions"])
@@ -135,6 +135,7 @@ def clone_shared_session(body: dict, user: str = Depends(get_current_user)):
 
 @router.get("/sessions/{session_id}")
 def get_single_session(session_id: str, user: str = Depends(get_current_user)):
+    from swarm_orchestrator import ACTIVE_SESSION_STREAMS
     session = get_session(session_id, user)
     messages = get_session_messages(session_id)
     workspace = get_session_workspace(session_id, user)
@@ -143,7 +144,8 @@ def get_single_session(session_id: str, user: str = Depends(get_current_user)):
         "session": session,
         "messages": messages,
         "workspace_files": workspace.get("files") or {},
-        "context_percent": percent
+        "context_percent": percent,
+        "active_stream": ACTIVE_SESSION_STREAMS.get(session_id)
     }
 
 
@@ -226,8 +228,8 @@ def adopt_draft_files(session_id: str, draft_id: str, user: str = Depends(get_cu
 
 
 @router.delete("/sessions/{session_id}")
-def delete_single_session(session_id: str, user: str = Depends(get_current_user)):
-    res = delete_session(session_id, user)
+async def delete_single_session(session_id: str, user: str = Depends(get_current_user)):
+    res = await asyncio.to_thread(delete_session, session_id, user)
 
     session_dir = os.path.join("uploads", str(session_id))
     if os.path.exists(session_dir):
@@ -236,6 +238,13 @@ def delete_single_session(session_id: str, user: str = Depends(get_current_user)
             print(f"[+] Cleaned up uploads folder for deleted session: {session_id}")
         except Exception as e:
             print(f"[-] Failed to delete uploads folder: {e}")
+
+    try:
+        from database import list_user_bots
+        bots = await asyncio.to_thread(list_user_bots, user)
+        await manager.broadcast_to_user(user, {"type": "bots_updated", "bots": bots})
+    except Exception:
+        pass
 
     return res
 
@@ -256,214 +265,89 @@ async def prepare_agent_payload(
     req: PreparePayloadRequest,
     user: str = Depends(get_current_user)
 ):
-    from prompt_utils import sanitize_history_roles, get_system_prompt, get_manager_system_prompt
-    from kilo_client import get_kilo_model_dynamic
-    from memory_engine import recall_user
-
-    query = req.message.strip()
-    raw_target = (req.target_agent or "").strip().lstrip("@").lower()
-    if raw_target == "manager" or re.search(r"(?:^|[\s\u00A0])@Manager\b", query, re.IGNORECASE):
-        responding_agent = "@Manager"
-    else:
-        responding_agent = None
-    enriched_query_parts = []
-
-    for att in req.attachments:
-        fn = att.get("filename")
-        on = att.get("original_name")
-        file_path = os.path.join("uploads", str(session_id), fn)
-        if not os.path.exists(file_path):
-            file_path = os.path.join("uploads", fn)
-        if os.path.exists(file_path):
-            try:
-                from rag_parser import extract_text_async
-                extracted_text = await extract_text_async(file_path, model=req.model)
-                enriched_query_parts.append(
-                    f"--- ATTACHED FILE: {on} ---\n"
-                    f"{extracted_text}\n"
-                    f"--------------------------------------"
-                )
-            except Exception as extract_err:
-                print(f"Error extracting text from attachment {fn}: {extract_err}")
-
-    if enriched_query_parts:
-        context_header = "\n\n".join(enriched_query_parts)
-        model_query = f"{context_header}\n\nUser Question:\n{query}"
-    else:
-        model_query = query
-
-    db_content = query
-    if req.attachments:
-        attachments_xml_parts = ["<attachments>"]
-        for att in req.attachments:
-            fn_esc = att.get("filename", "").replace('"', '&quot;')
-            on_esc = att.get("original_name", "").replace('"', '&quot;')
-            url_esc = att.get("url", "").replace('"', '&quot;')
-            tp_esc = att.get("type", "").replace('"', '&quot;')
-            sz_esc = str(att.get("size", 0))
-            pg_esc = str(att.get("num_pages", ""))
-            attachments_xml_parts.append(
-                f'  <attachment filename="{fn_esc}" original_name="{on_esc}" url="{url_esc}" type="{tp_esc}" size="{sz_esc}" num_pages="{pg_esc}" />'
-            )
-        attachments_xml_parts.append("</attachments>")
-        db_content = f"{query}\n\n" + "\n".join(attachments_xml_parts)
-
-    async def fetch_history():
-        return await asyncio.to_thread(get_session_messages, session_id)
-
-    async def fetch_soul():
-        return await asyncio.to_thread(recall_user, user, "")
-
-    async def fetch_profile():
-        from database import get_user_settings_profile
-        return await asyncio.to_thread(get_user_settings_profile, user)
-
-    async def fetch_workspace():
-        return await asyncio.to_thread(get_session_workspace, session_id, user)
-
-    messages_history, soul_context, profile, workspace = await asyncio.gather(
-        fetch_history(),
-        fetch_soul(),
-        fetch_profile(),
-        fetch_workspace()
+    from swarm_orchestrator import build_voxkage_turn_payload
+    built = await build_voxkage_turn_payload(
+        session_id=session_id,
+        user_id=user,
+        query=req.message,
+        attachments=req.attachments,
+        model=req.model,
+        variant=req.variant,
+        skip_tools=bool(req.skip_tools),
+        plan_mode=bool(req.plan_mode),
+        editing_file=req.editing_file,
+        target_agent=req.target_agent,
+        client_time=req.client_time,
+        log_user_msg=True,
     )
-
-    asyncio.create_task(asyncio.to_thread(log_message, session_id, "user", db_content))
-    if responding_agent == "@Manager":
-        asyncio.create_task(asyncio.to_thread(mark_session_has_manager, session_id, user))
-
-    current_time_str = req.client_time or datetime.now().strftime("%A, %B %d, %Y, %I:%M:%S %p")
-
-    system_prompt = get_manager_system_prompt() if responding_agent == "@Manager" else get_system_prompt()
-
-    mcp_info = ""
-    mcp_tools = []
-    if profile:
-        try:
-            connections = profile.get("mcp_connections") or {}
-            print(f"[*] /prepare user: {user}, active mcp connections: {list(connections.keys())}")
-            if connections:
-                mcp_info = "\n--- ACTIVE MCP CONNECTIONS ---\n"
-                for provider, conn in connections.items():
-                    if provider == "gmail":
-                        mcp_info += (
-                            "- Gmail is connected and fully authenticated via OAuth.\n"
-                            "  You MUST use the 'gmail__search_threads', 'gmail__get_thread', 'gmail__create_draft', 'gmail__list_drafts', and 'gmail__list_labels' tools to access and manage the user's mailbox.\n"
-                            "  Do not claim you cannot access emails, do not ask the user for passwords/credentials, and do not suggest opening a browser/laptop client; execute the tools directly.\n"
-                        )
-                        from mcp_servers.gmail.gmail_mcp import GMAIL_TOOLS
-                        tools_list = GMAIL_TOOLS
-                    elif provider in ("microsoft_word", "word"):
-                        mcp_info += (
-                            "- Microsoft Word (VoxKage Custom MCP) is connected.\n"
-                            "  You MUST use 'microsoft_word__create_word_document', 'microsoft_word__edit_word_document', 'microsoft_word__get_word_document', and 'microsoft_word__export_word_document' tools to create, view, edit, and export formatted .docx Word documents.\n"
-                            "  Do not claim you cannot create or edit Word documents; call the Microsoft Word tools directly.\n"
-                            "  DOCUMENT DESIGN: You have full creative freedom over typography (e.g. 'Georgia', 'Calibri', 'Arial', 'Garamond', 'Times New Roman'), color schemes, structure, and layout. Tables are optional (only include when tabular data is needed).\n"
-                            "  MATH FORMULAS: Format all formulas and mathematical symbols in LaTeX notation: use '$$ equation $$' for standalone display equations, and ALWAYS enclose inline math, variables, and table cell equations in single dollar signs like '$E=mc^2$', '$c$', '$\\hbar$', '$i\\hbar\\frac{\\partial}{\\partial t}\\Psi=\\hat{H}\\Psi$'.\n"
-                            "  WORKFLOW: After calling create_word_document, ALWAYS call get_word_document with the same doc_id to verify all sections were properly stored, then report to the user exactly what was created.\n"
-                            "  Always mention the exact filename (doc_id + '.docx') in your response so the artifact panel can detect and display it.\n"
-                        )
-                        from word_mcp import WORD_TOOLS
-                        tools_list = WORD_TOOLS
-                    else:
-                        mcp_info += f"- {provider.title()} is connected.\n"
-                        tools_list = conn.get("tools") if isinstance(conn.get("tools"), list) and conn["tools"] and isinstance(conn["tools"][0], dict) else []
-
-                    if not req.skip_tools:
-                        for t in tools_list:
-                            mcp_tools.append({
-                                "type": "function",
-                                "function": {
-                                    "name": f"{provider}__{t['name']}",
-                                    "description": f"[{provider.upper()} MCP] {t['description']}",
-                                    "parameters": t.get("inputSchema") or {"type": "object", "properties": {}}
-                                }
-                            })
-        except Exception as e:
-            print(f"[-] Failed to get MCP info/tools for /prepare: {e}")
-
-    ws_files = workspace.get("files") or {}
-    workspace_context = ""
-    if ws_files or req.editing_file:
-        ws_lines = ["\n--- LOCKED SESSION CODEBASE WORKSPACE ---"]
-        if ws_files:
-            ws_lines.append("These files are permanently saved in this chat session. Use list_code_files / read_code_file / search_code_files / update_code_file / rename_code_file / delete_code_file instead of recreating them:")
-            for fn, meta in ws_files.items():
-                code_str = meta.get("code") or ""
-                line_count = len(code_str.splitlines())
-                ver = meta.get("version", 1)
-                v_syntax = "syntax-ok" if meta.get("verified") else "unverified"
-                v_runtime = "preview-ok" if meta.get("runtime_verified") else "preview-pending"
-                ws_lines.append(f"- {fn} ({line_count} lines, v{ver}, {v_syntax}, {v_runtime})")
-        else:
-            ws_lines.append("Workspace currently has no files yet.")
-        if req.editing_file:
-            ws_lines.append(f"ACTIVE EDIT TARGET SELECTED BY USER: {req.editing_file}. Modify this file (and any linked CSS/JS files cleanly), then verify syntax & preview before finishing.")
-        workspace_context = "\n".join(ws_lines) + "\n"
-
-    system_prompt += (
-        f"\n\n--- DYNAMIC SESSION CONTEXT ---\n"
-        f"The current local date and time is {current_time_str}. Use this exact timestamp when answering any queries. Never guess the time.\n"
-        f"{workspace_context}"
-        f"{mcp_info}"
-        f"--- USER SOUL PROFILE MEMORIES ---\n{soul_context}\n\n"
-    )
-
-    if req.plan_mode:
-        system_prompt += (
-            "\n\n--- PLAN MODE ACTIVE ---\n"
-            "The user has selected PLAN MODE. Your response MUST be a clear, comprehensive implementation plan only.\n\n"
-            "STRICT RULES FOR PLAN GENERATION:\n"
-            "1. RESEARCH QUERIES: Do NOT execute web_search, web_fetch, or external search tools during plan generation. Outline what topics, search queries, and tools VoxKage will use during the execution phase instead.\n"
-            "2. EXISTING CODE QUERIES: You MAY inspect/read existing files to analyze codebase structure, but do NOT edit, write, or modify any files during plan generation.\n"
-            "3. FRESH PROJECT / FEATURE IDEAS: Outline the full architecture, file structure, component hierarchy, tech stack, and step-by-step build strategy.\n\n"
-            "MANDATORY FORMAT:\n"
-            "- Wrap your ENTIRE plan output inside <plan title=\"Display Title of the Plan\">...</plan> XML tags.\n"
-            "- Inside <plan>, use clean Markdown: ## Headings, ### Subheadings, bullet lists, numbered steps, and formatted markdown tables.\n"
-            "- Do NOT output <task_list> tags during Plan Mode. (Task lists are created when the user clicks Proceed in Work Mode).\n"
-            "Never skip the <plan title=\"...\"> tags.\n"
-        )
-    else:
-        system_prompt += (
-            "\n\n--- WORK MODE ACTIVE ---\n"
-            "You are in WORK MODE. Execute tasks directly using tool calls and clear answers.\n"
-            "Do NOT output <plan> or implementation plan tags in Work Mode.\n"
-            "If the user message begins with [PROCEED: ...] or asks to create or execute a todo list:\n"
-            "1. Output a concise <task_list> block at the beginning of your first response (or call 'update_task_list' with 'tasks'):\n"
-            "   <task_list>\n"
-            "   - [ ] Task 1: Concise summary\n"
-            "   - [ ] Task 2: Concise summary\n"
-            "   - [ ] Task 3: Concise summary\n"
-            "   </task_list>\n"
-            "2. As you finish each task or phase, call 'update_task_list(completed_tasks=[...], current_task=...)' with the 1-based task numbers just completed so the live todo list ticks off in real time before you move to the next task.\n"
-            "3. Before delivering your final summary, call 'update_task_list' marking all remaining tasks completed.\n"
-        )
-
-    messages = [{"role": "system", "content": system_prompt}]
-    formatted_history = []
-    for msg in messages_history:
-        formatted_history.append({
-            "role": msg["role"],
-            "content": msg["content"],
-            "sender_agent": msg.get("sender_agent")
-        })
-
-    for msg in sanitize_history_roles(formatted_history, responding_agent=responding_agent):
-        messages.append({"role": msg["role"], "content": msg["content"]})
-
-    messages.append({"role": "user", "content": model_query})
-
-    model_id = await get_kilo_model_dynamic(req.model)
-    from agent_loop import get_variant_overrides
-    from tool_schemas import TOOLS_SCHEMA
-
     return {
-        "model": model_id,
-        "messages": messages,
-        "tools": None if req.skip_tools else (TOOLS_SCHEMA + mcp_tools),
-        "variant_overrides": get_variant_overrides(req.variant),
-        "responding_agent": responding_agent
+        "model": built["model"],
+        "messages": built["messages"],
+        "tools": built["tools"],
+        "variant_overrides": built["variant_overrides"],
+        "responding_agent": built["responding_agent"],
     }
+
+
+@router.post("/sessions/{session_id}/run")
+async def run_session_background(
+    session_id: str,
+    req: RunSessionBackgroundRequest,
+    user: str = Depends(get_current_user),
+):
+    """Runs @VoxKage asynchronously on HF Spaces so responses finish even if tab/phone disconnects."""
+    from swarm_orchestrator import (
+        ACTIVE_SESSION_TASKS,
+        _extract_attachments_for_prompt,
+        run_voxkage_background_turn,
+    )
+    from database import reset_session_exchange_count
+
+    query = (req.message or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    await asyncio.to_thread(get_session, session_id, user)
+
+    existing_task = ACTIVE_SESSION_TASKS.pop(session_id, None)
+    if existing_task and not existing_task.done():
+        existing_task.cancel()
+
+    if not req.skip_user_log:
+        _, xml_block = await _extract_attachments_for_prompt(session_id, req.attachments or [], req.model or "kilo-auto/free")
+        db_content = f"{query}\n\n{xml_block}" if xml_block else query
+        await asyncio.to_thread(log_message, session_id, "user", db_content)
+        await asyncio.to_thread(reset_session_exchange_count, session_id, user)
+
+    task = asyncio.create_task(
+        run_voxkage_background_turn(
+            user_id=user,
+            session_id=session_id,
+            user_message=query,
+            attachments=req.attachments or [],
+            model_override=req.model or "kilo-auto/free",
+            variant=req.variant or "Max",
+            client_time=req.client_time,
+            plan_mode=bool(req.plan_mode),
+            editing_file=req.editing_file,
+            skip_user_log=bool(req.skip_user_log),
+        )
+    )
+    ACTIVE_SESSION_TASKS[session_id] = task
+    return {"status": "running", "session_id": session_id}
+
+
+@router.post("/sessions/{session_id}/cancel")
+async def cancel_session_background(
+    session_id: str,
+    user: str = Depends(get_current_user),
+):
+    from swarm_orchestrator import ACTIVE_SESSION_TASKS
+    await asyncio.to_thread(get_session, session_id, user)
+    task = ACTIVE_SESSION_TASKS.pop(session_id, None)
+    if task and not task.done():
+        task.cancel()
+    return {"status": "cancelled", "session_id": session_id}
 
 
 @router.post("/sessions/{session_id}/execute-tools")

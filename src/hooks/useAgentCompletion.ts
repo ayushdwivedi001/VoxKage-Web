@@ -23,9 +23,13 @@ import {
   compactSession,
   dispatchManagerMissionApi,
   cancelManagerMissionApi,
+  dispatchBotMentionApi,
+  startVoxKageBackgroundRunApi,
+  cancelVoxKageRunApi,
   BACKEND_URL,
   getToken,
 } from "@/lib/api";
+import { getBotsListSnapshot } from "@/lib/botsRegistry";
 
 function extractVisibleMessagesFromToolResults(results: Array<{ content?: unknown }>): Message[] {
   const out: Message[] = [];
@@ -246,6 +250,7 @@ export default function useAgentCompletion({
 }: UseAgentCompletionProps) {
   const [isStreaming, setIsStreaming] = React.useState(false);
   const activeMissionIdRef = React.useRef<string | null>(null);
+  const activeBgSessionRef = React.useRef<string | null>(null);
   const messagesRef = React.useRef<Message[]>(messages);
   React.useEffect(() => {
     messagesRef.current = messages;
@@ -490,6 +495,11 @@ export default function useAgentCompletion({
         console.warn("Mission cancel notice:", err)
       );
     }
+    const bgSid = activeBgSessionRef.current || currentSessionId;
+    if (bgSid) {
+      activeBgSessionRef.current = null;
+      cancelVoxKageRunApi(bgSid).catch(() => {});
+    }
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
@@ -618,10 +628,33 @@ export default function useAgentCompletion({
       return;
     }
 
+    // Extract any direct permanent custom @BotHandle mentions (excluding @Manager and @VoxKage)
+    const extractMentionedCustomHandles = (rawText: string): string[] => {
+      const customBots = getBotsListSnapshot().filter((b) => !b.isSystem);
+      if (customBots.length === 0) return [];
+      const byLower = new Map(customBots.map((b) => [b.handle.toLowerCase(), b.handle]));
+      const found: string[] = [];
+      const seen = new Set<string>();
+      const re = /(?:^|[\s\u00A0])@([A-Za-z0-9_-]+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(rawText)) !== null) {
+        const canonical = byLower.get(`@${m[1].toLowerCase()}`);
+        if (canonical && !seen.has(canonical)) {
+          seen.add(canonical);
+          found.push(canonical);
+        }
+      }
+      return found;
+    };
+
     // Durable HF Spaces @Manager Swarm Orchestration path (survives tab/phone close)
     const isManagerMention = /(?:^|[\s\u00A0])@Manager\b/i.test(text);
     const shouldRouteToManagerOrchestrator =
       targetAgent === "@Manager" || (isManagerMention && !text.trim().startsWith("/compact"));
+    const mentionedCustomHandles =
+      !shouldRouteToManagerOrchestrator && !text.trim().startsWith("/compact")
+        ? extractMentionedCustomHandles(text)
+        : [];
 
     if (shouldRouteToManagerOrchestrator) {
       setMessages((prev) => {
@@ -694,6 +727,96 @@ export default function useAgentCompletion({
       return;
     }
 
+    // Direct @BotHandle routing anywhere in Home Chat without going through @Manager
+    if (mentionedCustomHandles.length > 0) {
+      setMessages((prev) => {
+        const copy = [...prev];
+        const idx = copy.findIndex((m) => m.id === assistantMsg.id);
+        if (idx !== -1) {
+          copy[idx] = {
+            ...copy[idx],
+            senderAgent: mentionedCustomHandles[0],
+            thinkingSteps: [
+              {
+                id: "step-direct-bot-init",
+                label: `${mentionedCustomHandles.join(", ")} preparing response...`,
+                shortLabel: `${mentionedCustomHandles[0]} is working...`,
+                status: "pending",
+              },
+            ],
+          };
+        }
+        return copy;
+      });
+
+      try {
+        const activeDraft = draftSessionId;
+        if (!sessionId) {
+          const words = text.trim().split(" ");
+          const defaultName = words.slice(0, 4).join(" ") + (words.length > 4 ? "..." : "");
+          const preSess = await createSession(defaultName || "New Chat", createSessionBotId);
+          sessionId = preSess.id;
+          setCurrentSessionId(preSess.id);
+          setChatTitle(preSess.name || defaultName);
+          setSessionsList((prev) => [preSess, ...prev]);
+          if (activeDraft) {
+            try {
+              await adoptDraftFiles(preSess.id, activeDraft);
+              finalAttachments = finalAttachments.map((att) => ({
+                ...att,
+                url: att.url.replace(activeDraft, preSess.id),
+              }));
+              setDraftSessionId(null);
+            } catch {}
+          }
+        }
+
+        const mentionRes = await dispatchBotMentionApi({
+          origin_session_id: sessionId,
+          target_handles: mentionedCustomHandles,
+          message: text.trim(),
+          model: selectedModel,
+          variant: selectedVariant,
+          attachments: finalAttachments,
+        });
+
+        const targetSid = mentionRes.session_id;
+        if (!sessionId && targetSid) {
+          setCurrentSessionId(targetSid);
+          if (mentionRes.session) {
+            setChatTitle(mentionRes.session.name || "New Chat");
+            setSessionsList((prev) => [mentionRes.session, ...prev]);
+          }
+        } else if (sessionId && Array.isArray(mentionRes.dispatched_handles)) {
+          setSessionsList((prev) =>
+            prev.map((s) => {
+              if (s.id !== sessionId) return s;
+              const existing = Array.isArray(s.participating_bots) ? s.participating_bots : [];
+              const merged = Array.from(new Set([...existing, ...mentionRes.dispatched_handles]));
+              return { ...s, participating_bots: merged };
+            })
+          );
+        }
+      } catch (botErr: any) {
+        console.error("Failed to dispatch @Bot mention:", botErr);
+        setMessages((prev) => {
+          const copy = [...prev];
+          const idx = copy.findIndex((m) => m.id === assistantMsg.id);
+          if (idx !== -1) {
+            copy[idx] = {
+              ...copy[idx],
+              content: `[Notice: ${botErr?.message || "Failed to reach mentioned bot."}]`,
+              status: "completed",
+            };
+          }
+          return copy;
+        });
+      } finally {
+        setIsStreaming(false);
+      }
+      return;
+    }
+
     const activeEditingTarget = editingFile;
     const promptText = buildPromptWithWorkspaceContext(
       text,
@@ -703,731 +826,33 @@ export default function useAgentCompletion({
       workspaceFiles
     );
 
-    // Now, run the actual request flow:
+    // Durable HF Spaces background execution for standard @VoxKage turns (survives reloads, switching chats & sleep)
     const startAgentLoop = async (actualSessionId: string, finalAtts: any[]) => {
-      let finalAssistantContent = "";
-      let activeAssistantMsgId = assistantMsg.id;
-
       try {
-        if (
-          actualSessionId &&
-          (!sessionToolsCache[actualSessionId] || sessionToolsCache[actualSessionId].length === 0) &&
-          sessionToolsCache["__boot_tools__"] &&
-          sessionToolsCache["__boot_tools__"].length > 0
-        ) {
-          sessionToolsCache[actualSessionId] = sessionToolsCache["__boot_tools__"];
-        }
-
-        const hasToolsCached = !!(actualSessionId && sessionToolsCache[actualSessionId] && sessionToolsCache[actualSessionId].length > 0);
-
         const initialInfo = resolveModelInfo(selectedModel);
-
-        const prepRes = await prepareSessionPayload(
-          actualSessionId,
-          promptText,
-          finalAtts,
-          initialInfo.modelId,
-          selectedVariant,
-          hasToolsCached,
-          buildModeRef.current === "Plan",
-          activeEditingTarget,
-          targetAgent
-        );
-
-        const responderAgent: string | undefined =
-          prepRes.responding_agent || (targetAgent || undefined);
-
-        if (responderAgent) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === activeAssistantMsgId ? { ...m, senderAgent: responderAgent } : m
-            )
-          );
-          if (responderAgent === "@Manager") {
-            setSessionsList((prev) =>
-              prev.map((s) => (s.id === actualSessionId ? { ...s, has_manager: true } : s))
-            );
-          }
-        }
-
-        let messagesPayload = prepRes.messages;
-        const activeModelId = prepRes.model || initialInfo.modelId;
-        const variantOverrides = prepRes.variant_overrides;
-
-        let tools = prepRes.tools;
-        if (hasToolsCached) {
-          tools = sessionToolsCache[actualSessionId];
-        } else if (prepRes.tools) {
-          sessionToolsCache[actualSessionId] = prepRes.tools;
-        }
-
-        const activeProvider = "kilo";
-        const activeKey = getToken();
-        if (!activeKey) {
-          throw new Error("Session expired. Please sign in again.");
-        }
-
-        let targetUrl = "/api/completions/proxy";
-
-        let loopCount = 0;
-        const maxLoop = 16;
-        const accumulatedCreatedFiles: Record<string, string> = {};
-        let liveWorkspaceSnapshot: Record<string, WorkspaceFileEntry> = { ...workspaceFiles };
-        let hasTouchedWebFiles = false;
-        let previewVerifiedDirty = false;
-        let lastParsedTaskXml = "";
-        const controller = new AbortController();
-        abortControllerRef.current = controller;
-
-        while (loopCount < maxLoop) {
-          loopCount++;
-
-          const body: any = {
-            model: activeModelId,
-            messages: messagesPayload,
-            stream: true,
-            ...variantOverrides,
-          };
-
-          const isAgentic = (selectedVariant || "High").toUpperCase() in { HIGH: 1, XHIGH: 1, MAX: 1 };
-          if (isAgentic && tools && tools.length > 0) {
-            body.tools = tools;
-            body.tool_choice = "auto";
-          }
-
-          let res: Response | null = null;
-          let lastFetchError: any = null;
-          let currentContent = "";
-          let currentReasoning = "";
-          let currentToolCalls: any[] = [];
-          const maxAttempts = 10;
-          const retryDelayMs = 3000;
-
-          for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-            if (controller.signal.aborted) break;
-
-            try {
-              res = await fetch(targetUrl, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  Authorization: `Bearer ${activeKey}`,
-                  "x-provider": activeProvider,
-                },
-                body: JSON.stringify(body),
-                signal: controller.signal,
-              });
-
-              if (!res.ok) {
-                const status = res.status;
-                const errText = await res.text();
-                lastFetchError = new Error(`Provider Error (HTTP ${status}): ${errText}`);
-                console.warn(`[Completion] Attempt ${attempt}/${maxAttempts} failed with status ${status}. Retrying same model in 3s...`);
-                if (attempt < maxAttempts) {
-                  await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-                  continue;
-                }
-                break;
-              }
-
-              const reader = res.body?.getReader();
-              if (!reader) {
-                lastFetchError = new Error("Response body is not readable.");
-                if (attempt < maxAttempts) {
-                  await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-                  continue;
-                }
-                break;
-              }
-
-              const decoder = new TextDecoder("utf-8");
-              let buffer = "";
-              let streamHadError = false;
-              let sseErrorMsg = "";
-              currentContent = "";
-              currentToolCalls = [];
-
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split("\n");
-                buffer = lines.pop() || "";
-
-                for (const line of lines) {
-                  const cleanLine = line.trim();
-                  if (!cleanLine) continue;
-                  if (cleanLine === "data: [DONE]") break;
-
-                  if (cleanLine.startsWith("data:")) {
-                    const sseData = cleanLine.substring(5).trim();
-                    if (!sseData) continue;
-
-                    // Detect error payloads inside 200 SSE responses from proxy
-                    if (sseData.startsWith("Error") || sseData.includes('"error"')) {
-                      try {
-                        const parsedErr = JSON.parse(sseData.startsWith("Error") ? sseData.substring(sseData.indexOf("{")) : sseData);
-                        sseErrorMsg = parsedErr.error?.message || parsedErr.message || sseData;
-                      } catch (_) {
-                        sseErrorMsg = sseData;
-                      }
-                      streamHadError = true;
-                      break;
-                    }
-
-                    try {
-                      const dataJson = JSON.parse(sseData);
-                      const choice = dataJson.choices?.[0];
-                      if (!choice) continue;
-
-                      const delta = choice.delta;
-
-                      // Capture reasoning / thinking stream tokens
-                      const reasoningPiece = delta?.reasoning_content || delta?.reasoning || delta?.thought || "";
-                      if (reasoningPiece) {
-                        currentReasoning += reasoningPiece;
-                        setMessages((prev) => {
-                          if (prev.length === 0) return prev;
-                          const copy = [...prev];
-                          const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-                          if (idx !== -1) {
-                            copy[idx].thinkingContent = currentReasoning;
-                            copy[idx].status = "thinking";
-
-                            const steps = copy[idx].thinkingSteps ? [...copy[idx].thinkingSteps] : [];
-                            const turnThoughtId = `thought-turn-${loopCount}-${activeAssistantMsgId}`;
-                            const tIdx = steps.findIndex((s) => s.id === turnThoughtId);
-                            
-                            const thoughtLabel = loopCount === 1 
-                              ? "Initial Analysis & Strategy" 
-                              : loopCount === 2 
-                                ? "Evaluating findings & planning next step"
-                                : `Synthesizing findings & formulating response (Turn ${loopCount})`;
-                            const thoughtShortLabel = loopCount === 1 
-                              ? "Analyzing query..." 
-                              : loopCount === 2
-                                ? "Evaluating findings..."
-                                : "Synthesizing response...";
-
-                            if (tIdx === -1) {
-                              steps.push({
-                                id: turnThoughtId,
-                                label: thoughtLabel,
-                                shortLabel: thoughtShortLabel,
-                                status: "pending",
-                                type: "thought",
-                                thoughtText: currentReasoning,
-                              });
-                            } else {
-                              steps[tIdx] = {
-                                ...steps[tIdx],
-                                thoughtText: currentReasoning,
-                                status: "pending",
-                              };
-                            }
-                            copy[idx].thinkingSteps = steps;
-                          }
-                          return copy;
-                        });
-                      }
-
-                      if (delta?.content) {
-                        currentContent += delta.content;
-                        finalAssistantContent += delta.content;
-                        if (buildModeRef.current === "Work") {
-                          const xmlMatch = finalAssistantContent.match(/<task_list>[\s\S]*?<\/task_list>/i);
-                          if (xmlMatch && xmlMatch[0] !== lastParsedTaskXml) {
-                            lastParsedTaskXml = xmlMatch[0];
-                            const parsedTasks = parseTaskListBlock(xmlMatch[0]);
-                            if (parsedTasks.length > 0) {
-                              setSessionTasks(actualSessionId, parsedTasks);
-                            }
-                          }
-                        }
-                        setMessages((prev) => {
-                          if (prev.length === 0) return prev;
-                          const copy = [...prev];
-                          const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-                          if (idx !== -1) {
-                            // If any synthesis or reasoning step is pending, mark it success on first content arrival
-                            if (copy[idx].thinkingSteps) {
-                              copy[idx].thinkingSteps = copy[idx].thinkingSteps.map((s) =>
-                                s.status === "pending" ? { ...s, status: "success" } : s
-                              );
-                            }
-                            const precedingUserMsg = copy[idx - 1];
-                            const isPlanModeMessage = buildModeRef.current === "Plan" || 
-                              (precedingUserMsg && precedingUserMsg.content && (precedingUserMsg.content.includes("[PLAN MODE]") || precedingUserMsg.content.includes("/plan")));
-
-                            // Enforce mode check: ALWAYS render plan card if user is in Plan mode!
-                            if (isPlanModeMessage) {
-                              copy[idx].type = "plan";
-                              const planMatch = finalAssistantContent.match(/<plan(?:\s+title=["']([^"']+)["'])?>([\s\S]*)/i);
-                              if (planMatch) {
-                                copy[idx].planTitle = planMatch[1] || "Implementation Plan";
-                                copy[idx].content = planMatch[2].replace(/<\/plan>/g, "").trim();
-                              } else {
-                                const firstLine = finalAssistantContent.trim().split("\n")[0] || "";
-                                const headingMatch = firstLine.match(/^(?:#+\s*|\*\*\s*)([^\*\n#]+)/);
-                                copy[idx].planTitle = headingMatch ? headingMatch[1].trim() : "Implementation Plan";
-                                copy[idx].content = finalAssistantContent.trim();
-                              }
-                            } else if (buildModeRef.current === "Work") {
-                              let cleanContent = finalAssistantContent
-                                .replace(/<plan(?:\s+title=["'][^"']+["'])?>/gi, "")
-                                .replace(/<\/plan>/gi, "");
-                              
-                              if (finalAssistantContent.includes("<task_list>")) {
-                                const taskMatch = finalAssistantContent.match(/<task_list>([\s\S]*?)<\/task_list>/i);
-                                if (taskMatch) {
-                                  const lines = taskMatch[1].split("\n");
-                                  const parsedTasks: any[] = [];
-                                  lines.forEach((line, tIdx) => {
-                                    const trimmed = line.trim();
-                                    if (trimmed.startsWith("- [ ]") || trimmed.startsWith("- [x]") || trimmed.startsWith("- [/]")) {
-                                      const isDone = trimmed.startsWith("- [x]");
-                                      const isInProg = trimmed.startsWith("- [/]");
-                                      const taskText = trimmed.replace(/^-\s*\[[ x/\]]\s*/i, "").trim();
-                                      if (taskText) {
-                                        parsedTasks.push({
-                                          id: `task-${tIdx}-${Date.now()}`,
-                                          text: taskText,
-                                          status: isDone ? "completed" : isInProg ? "in_progress" : tIdx === 0 ? "in_progress" : "pending",
-                                        });
-                                      }
-                                    }
-                                  });
-                                  if (parsedTasks.length > 0) {
-                                    setActiveTasks(parsedTasks);
-                                  }
-                                  cleanContent = cleanContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-                                }
-                              }
-
-                              copy[idx].content = cleanContent;
-                            }
-                            copy[idx].status = "streaming";
-                          }
-                          return copy;
-                        });
-                      }
-
-                      if (delta?.tool_calls) {
-                        delta.tool_calls.forEach((tc: any) => {
-                          const tcIdx = tc.index ?? 0;
-                          while (currentToolCalls.length <= tcIdx) {
-                            currentToolCalls.push({
-                              id: "",
-                              type: "function",
-                              function: { name: "", arguments: "" },
-                            });
-                          }
-                          if (tc.id) currentToolCalls[tcIdx].id = tc.id;
-                          if (tc.function?.name) currentToolCalls[tcIdx].function.name = tc.function.name;
-                          if (tc.function?.arguments)
-                            currentToolCalls[tcIdx].function.arguments += tc.function.arguments;
-                        });
-                      }
-                    } catch (jsonErr) {}
-                  }
-                }
-                if (streamHadError) break;
-              }
-
-              if (streamHadError) {
-                lastFetchError = new Error(`Provider Stream Error: ${sseErrorMsg}`);
-                console.warn(`[Completion] Stream error on attempt ${attempt}/${maxAttempts} (${sseErrorMsg}). Retrying same model in 3s...`);
-                if (attempt < maxAttempts) {
-                  await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-                  continue;
-                }
-                break;
-              }
-
-              // Successfully read stream
-              lastFetchError = null;
-              break;
-
-            } catch (fetchErr: any) {
-              if (targetUrl !== "/api/completions/proxy") {
-                console.warn("Custom proxy failed to fetch, trying local proxy fallback...");
-                targetUrl = "/api/completions/proxy";
-                attempt--;
-                continue;
-              }
-              lastFetchError = fetchErr;
-              console.warn(`[Completion] Attempt ${attempt}/${maxAttempts} exception: ${fetchErr.message}. Retrying in 3s...`, fetchErr);
-              if (attempt < maxAttempts) {
-                await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-              }
-            }
-          }
-
-          if (lastFetchError) {
-            throw lastFetchError;
-          }
-
-          // Fallback: If no content was streamed but model produced reasoning or stopped, ensure response is not empty
-          if (!finalAssistantContent.trim() && currentReasoning.trim() && currentToolCalls.length === 0) {
-            finalAssistantContent = currentReasoning.trim();
-            setMessages((prev) => {
-              if (prev.length === 0) return prev;
-              const copy = [...prev];
-              const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-              if (idx !== -1) {
-                copy[idx].content = finalAssistantContent;
-              }
-              return copy;
-            });
-          }
-
-          if (currentToolCalls.length > 0) {
-            setMessages((prev) => {
-              if (prev.length === 0) return prev;
-              const copy = [...prev];
-              const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-              if (idx !== -1) {
-                const steps = copy[idx].thinkingSteps ? [...copy[idx].thinkingSteps] : [];
-                // Mark the current turn's thought step as completed (success)
-                const turnThoughtId = `thought-turn-${loopCount}-${activeAssistantMsgId}`;
-                const tIdx = steps.findIndex((s) => s.id === turnThoughtId);
-                if (tIdx !== -1) {
-                  steps[tIdx] = { ...steps[tIdx], status: "success" };
-                }
-
-                currentToolCalls.forEach((tc) => {
-                  const formatted = formatToolStep(tc);
-                  const existing = steps.some((s) => s.id === formatted.id || (s.toolName === formatted.toolName && s.label === formatted.label));
-                  if (!existing) {
-                    steps.push(formatted);
-                  }
-                });
-                copy[idx].thinkingSteps = steps;
-                copy[idx].status = "thinking";
-              }
-              return copy;
-            });
-
-            currentToolCalls.forEach((tc) => applyUpdateTaskListTool(actualSessionId, tc));
-
-            const backendToolCalls = currentToolCalls.filter((tc) => (tc.function?.name || tc.name) !== "verify_preview");
-            const previewToolCalls = currentToolCalls.filter((tc) => (tc.function?.name || tc.name) === "verify_preview");
-
-            const toolExecRes = backendToolCalls.length > 0
-              ? await executeBackendTools(actualSessionId, backendToolCalls)
-              : { results: [], tags: {}, created_files: {}, deleted_files: [], workspace_files: liveWorkspaceSnapshot };
-
-            if (toolExecRes.workspace_files && typeof toolExecRes.workspace_files === "object") {
-              liveWorkspaceSnapshot = { ...toolExecRes.workspace_files };
-              setWorkspaceFiles?.(liveWorkspaceSnapshot);
-            }
-
-            if (Array.isArray(toolExecRes.deleted_files) && toolExecRes.deleted_files.length > 0) {
-              for (const delName of toolExecRes.deleted_files) {
-                delete accumulatedCreatedFiles[delName];
-                finalAssistantContent = stripFileCodeFence(finalAssistantContent, delName);
-                setActiveFile((prev) => (prev && prev.name.toLowerCase() === delName.toLowerCase() ? null : prev));
-              }
-            }
-
-            const createdFiles = toolExecRes.created_files;
-            if (createdFiles && typeof createdFiles === "object") {
-              Object.assign(accumulatedCreatedFiles, createdFiles);
-              for (const [fname, fcode] of Object.entries(createdFiles)) {
-                if (!fname || typeof fcode !== "string") continue;
-                if (isRunnableWebFile(fname)) {
-                  hasTouchedWebFiles = true;
-                  previewVerifiedDirty = true;
-                }
-                finalAssistantContent = upsertFileCodeFence(finalAssistantContent, fname, fcode);
-                setActiveFile((prev) =>
-                  prev && prev.name.toLowerCase() === fname.toLowerCase()
-                    ? { name: fname, code: fcode }
-                    : prev
-                );
-              }
-            }
-
-            // Build current files map for live browser sandbox verification
-            const rawFilesMap: Record<string, string> = {};
-            for (const [k, meta] of Object.entries(liveWorkspaceSnapshot)) {
-              if (meta && typeof meta.code === "string") rawFilesMap[k] = meta.code;
-            }
-            for (const [k, codeStr] of Object.entries(accumulatedCreatedFiles)) {
-              if (typeof codeStr === "string") rawFilesMap[k] = codeStr;
-            }
-
-            for (const ptc of previewToolCalls) {
-              let entryArg = "";
-              try {
-                const parsedArgs = JSON.parse(ptc.function?.arguments || "{}");
-                entryArg = parsedArgs.entry_file || "";
-              } catch (_) {}
-              const previewCheck = await runHiddenPreviewVerification({
-                entryFile: entryArg,
-                filesMap: rawFilesMap,
-              });
-              if (previewCheck.entry_file && liveWorkspaceSnapshot[previewCheck.entry_file]) {
-                liveWorkspaceSnapshot[previewCheck.entry_file] = {
-                  ...liveWorkspaceSnapshot[previewCheck.entry_file],
-                  runtime_verified: previewCheck.runtime_verified,
-                };
-                setWorkspaceFiles?.({ ...liveWorkspaceSnapshot });
-              }
-              if (previewCheck.runtime_verified) {
-                previewVerifiedDirty = false;
-              } else {
-                previewVerifiedDirty = true;
-              }
-              toolExecRes.results.push({
-                role: "tool",
-                tool_call_id: ptc.id,
-                content: JSON.stringify(previewCheck),
-              });
-            }
-
-            // Preserve original tool_call order in messagesPayload
-            const orderedResults = currentToolCalls
-              .map((tc) => toolExecRes.results.find((r: any) => r.tool_call_id === tc.id))
-              .filter(Boolean);
-
-            messagesPayload.push({
-              role: "assistant",
-              content: currentContent || null,
-              tool_calls: currentToolCalls,
-            });
-
-            orderedResults.forEach((r: any) => {
-              messagesPayload.push(r);
-            });
-
-            setMessages((prev) => {
-              if (prev.length === 0) return prev;
-              const copy = [...prev];
-              const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-              if (idx !== -1) {
-                const steps = copy[idx].thinkingSteps ? [...copy[idx].thinkingSteps] : [];
-                const updatedSteps = steps.map((s) => {
-                  const match = toolExecRes.results.find((r: any) => r.tool_call_id === s.id);
-                  if (match) {
-                    let isError = match.content && match.content.startsWith("Error");
-                    let parsedResults = null;
-                    let items = s.items ? [...s.items] : [];
-                    try {
-                      if (!isError && match.content) {
-                        parsedResults = JSON.parse(match.content);
-                        if (parsedResults && (parsedResults.status === "error" || parsedResults.valid === false || parsedResults.runtime_verified === false)) {
-                          isError = true;
-                        }
-                        if (Array.isArray(parsedResults)) {
-                          const resultItems = parsedResults.map((r: any) => ({
-                            title: r.title || r.url || "",
-                            url: r.url || "",
-                            domain: extractDomain(r.url),
-                            snippet: r.snippet || "",
-                          }));
-                          // Preserve queries and append discovered links
-                          items = [...items, ...resultItems];
-                        }
-                      }
-                    } catch (_) {}
-
-                    return {
-                      ...s,
-                      status: isError ? ("failed" as const) : ("success" as const),
-                      resultContent: parsedResults || match.content,
-                      items,
-                    };
-                  }
-                  return s;
-                });
-
-                copy[idx].thinkingSteps = updatedSteps;
-              }
-              const inserted = extractVisibleMessagesFromToolResults(toolExecRes.results);
-              return insertVisibleMessagesBeforeAnchor(copy, activeAssistantMsgId, inserted);
-            });
-
-            const tags = toolExecRes.tags || {};
-            if (tags.map_tag) finalAssistantContent += `\n\n${tags.map_tag}`;
-            if (tags.weather_tag) finalAssistantContent += `\n\n${tags.weather_tag}`;
-            if (tags.chart_tag) finalAssistantContent += `\n\n${tags.chart_tag}`;
-            if (tags.timeline_tag) finalAssistantContent += `\n\n${tags.timeline_tag}`;
-            if (tags.sources_tag) {
-              finalAssistantContent = finalAssistantContent
-                .replace(/<Sources[\s\S]*?\/>/gi, "")
-                .trim();
-              finalAssistantContent += `\n\n${tags.sources_tag}`;
-            }
-
-            // Extract Word artifacts from tool results so preview shows real content
-            // Also embed as fenced block in finalAssistantContent so it persists to Supabase (mirrors code file persistence)
-            toolExecRes.results.forEach((r: any) => {
-              try {
-                const parsed = JSON.parse(r.content || "{}");
-                if (parsed.artifact && parsed.artifact.type === "word" && parsed.artifact.name && parsed.artifact.content) {
-                  const artName = parsed.artifact.name as string;
-                  const artContent = parsed.artifact.content as string;
-                  // 1. Update live RAM preview
-                  setWordArtifacts((prev) => {
-                    const next = new Map(prev);
-                    next.set(artName, artContent);
-                    return next;
-                  });
-                  // 2. Embed as fenced block so logAssistantResponse saves it to Supabase
-                  const wordBlock = `\n\n\`\`\`word ${artName}\n${artContent}\n\`\`\``;
-                  if (!finalAssistantContent.includes(`\`\`\`word ${artName}`)) {
-                    finalAssistantContent += wordBlock;
-                  } else {
-                    // Replace existing block with latest content
-                    finalAssistantContent = finalAssistantContent.replace(
-                      new RegExp(`\`\`\`word ${artName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?\`\`\``, "g"),
-                      `\`\`\`word ${artName}\n${artContent}\n\`\`\``
-                    );
-                  }
-                }
-              } catch (_) {}
-            });
-
-            setMessages((prev) => {
-              if (prev.length === 0) return prev;
-              const copy = [...prev];
-              const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-              if (idx !== -1) {
-                copy[idx].content = finalAssistantContent;
-              }
-              return copy;
-            });
-          } else {
-            // Enforced zero-console-error check before presenting generated/edited web files
-            if (hasTouchedWebFiles && previewVerifiedDirty && loopCount < maxLoop - 1) {
-              const rawFilesMap: Record<string, string> = {};
-              for (const [k, meta] of Object.entries(liveWorkspaceSnapshot)) {
-                if (meta && typeof meta.code === "string") rawFilesMap[k] = meta.code;
-              }
-              for (const [k, codeStr] of Object.entries(accumulatedCreatedFiles)) {
-                if (typeof codeStr === "string") rawFilesMap[k] = codeStr;
-              }
-
-              const gateStepId = `verify-gate-${loopCount}-${activeAssistantMsgId}`;
-              setMessages((prev) => {
-                const copy = [...prev];
-                const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-                if (idx !== -1) {
-                  const steps = copy[idx].thinkingSteps ? [...copy[idx].thinkingSteps] : [];
-                  steps.push({
-                    id: gateStepId,
-                    label: "Verifying live browser console logs...",
-                    shortLabel: "Checking preview console...",
-                    status: "pending",
-                    type: "code",
-                    provider: "Live Sandbox",
-                    toolName: "verify_preview",
-                  });
-                  copy[idx].thinkingSteps = steps;
-                  copy[idx].status = "thinking";
-                }
-                return copy;
-              });
-
-              const gateCheck = await runHiddenPreviewVerification({ filesMap: rawFilesMap });
-              if (gateCheck.entry_file && liveWorkspaceSnapshot[gateCheck.entry_file]) {
-                liveWorkspaceSnapshot[gateCheck.entry_file] = {
-                  ...liveWorkspaceSnapshot[gateCheck.entry_file],
-                  runtime_verified: gateCheck.runtime_verified,
-                };
-                setWorkspaceFiles?.({ ...liveWorkspaceSnapshot });
-              }
-
-              setMessages((prev) => {
-                const copy = [...prev];
-                const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-                if (idx !== -1 && copy[idx].thinkingSteps) {
-                  copy[idx].thinkingSteps = copy[idx].thinkingSteps!.map((s) =>
-                    s.id === gateStepId
-                      ? { ...s, status: gateCheck.runtime_verified ? "success" : "failed", resultContent: gateCheck }
-                      : s
-                  );
-                }
-                return copy;
-              });
-
-              if (!gateCheck.runtime_verified && gateCheck.errors.length > 0) {
-                previewVerifiedDirty = true;
-                messagesPayload.push({
-                  role: "assistant",
-                  content: currentContent || "",
-                });
-                messagesPayload.push({
-                  role: "user",
-                  content:
-                    `[AUTOMATED RUNTIME CONSOLE CHECK FAILED for ${gateCheck.entry_file} — MUST FIX BEFORE PRESENTING]\n` +
-                    `The live sandbox detected these runtime/console errors:\n- ${gateCheck.errors.join("\n- ")}\n` +
-                    `Inspect exact lines with read_code_file / search_code_files, fix every error via update_code_file, re-run verify_code_file and verify_preview until 0 errors remain, then provide your concise final response.`,
-                });
-                // Clear earlier premature final prose so final card cleanly summarizes after fixes
-                finalAssistantContent = "";
-                for (const [fn, fc] of Object.entries(accumulatedCreatedFiles)) {
-                  if (fc) finalAssistantContent = upsertFileCodeFence(finalAssistantContent, fn, fc);
-                }
-                continue;
-              }
-              previewVerifiedDirty = false;
-            }
-            break;
-          }
-        }
-
-        const cleanFinalToLog = finalAssistantContent.replace(/<task_list>[\s\S]*?<\/task_list>/gi, "").trim();
-        const activeSnap = messagesRef.current.find((m) => m.id === activeAssistantMsgId);
-        const finalElapsed = Math.max(
-          (Date.now() - (activeSnap?.thinkingStart || Date.now())) / 1000,
-          0.1
-        );
-        const stepsForDb = serializeThinkingStepsForDb(activeSnap?.thinkingSteps);
-        logAssistantResponse(
-          actualSessionId,
-          cleanFinalToLog,
-          accumulatedCreatedFiles,
-          liveWorkspaceSnapshot,
-          responderAgent,
-          stepsForDb,
-          Number(finalElapsed.toFixed(2))
-        ).catch((err) =>
-          console.error("Failed to log assistant response:", err)
-        );
-
-        setSessionTasks(actualSessionId, (prevTasks) =>
-          prevTasks.length > 0 ? prevTasks.map((t) => ({ ...t, status: "completed" as const })) : prevTasks
-        );
-
-        setMessages((prev) => {
-          if (prev.length === 0) return prev;
-          const copy = [...prev];
-          const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
-          if (idx !== -1) {
-            copy[idx].status = "completed";
-            const elapsed = (Date.now() - (copy[idx].thinkingStart || Date.now())) / 1000;
-            copy[idx].thinkingDuration = Math.max(elapsed, 0.1);
-          }
-          return copy;
+        activeBgSessionRef.current = actualSessionId;
+        await startVoxKageBackgroundRunApi(actualSessionId, {
+          message: promptText,
+          attachments: finalAtts,
+          model: initialInfo.modelId,
+          variant: selectedVariant,
+          plan_mode: buildModeRef.current === "Plan",
+          editing_file: activeEditingTarget,
+          skip_user_log: false,
         });
       } catch (err: any) {
-        if (err.name === "AbortError") return;
+        activeBgSessionRef.current = null;
+        setIsStreaming(false);
         setMessages((prev) => {
           if (prev.length === 0) return prev;
           const copy = [...prev];
-          const idx = copy.findIndex((m) => m.id === activeAssistantMsgId);
+          const idx = copy.findIndex((m) => m.id === assistantMsg.id);
           if (idx !== -1) {
-            copy[idx].content = `[System Error: ${err.message}]`;
+            copy[idx].content = `[System Error: ${err?.message || "Failed to start background task"}]`;
             copy[idx].status = "completed";
           }
           return copy;
         });
-      } finally {
-        abortControllerRef.current = null;
-        setIsStreaming(false);
       }
     };
 
@@ -1517,28 +942,48 @@ export default function useAgentCompletion({
 
       setMessages([...truncatedMessages, newAssistantMsg]);
 
+      const parsedAttachments: any[] = [];
+      if (attachmentsXmlStart !== -1) {
+        const xmlBlock = originalUserMsg.content.substring(attachmentsXmlStart);
+        const attachmentsRegex =
+          /<attachment filename="([^"]+)" original_name="([^"]+)" url="([^"]+)" type="([^"]+)" size="([^"]+)"(?: num_pages="([^"]+)")? \/>/g;
+        let match;
+        while ((match = attachmentsRegex.exec(xmlBlock)) !== null) {
+          parsedAttachments.push({
+            filename: match[1],
+            original_name: match[2],
+            url: match[3],
+            type: match[4],
+            size: parseInt(match[5], 10),
+            num_pages: match[6] ? parseInt(match[6], 10) : undefined,
+          });
+        }
+      }
+
+      const isMgrResubmit =
+        targetAgent === "@Manager" || /(?:^|[\s\u00A0])@Manager\b/i.test(newText);
+
+      if (!isMgrResubmit && currentSessionId) {
+        const initialInfo = resolveModelInfo(selectedModel);
+        activeBgSessionRef.current = currentSessionId;
+        await startVoxKageBackgroundRunApi(currentSessionId, {
+          message: newText,
+          attachments: parsedAttachments,
+          model: initialInfo.modelId,
+          variant: selectedVariant,
+          plan_mode: buildModeRef.current === "Plan",
+          editing_file: editingFile,
+          skip_user_log: true,
+        });
+        return;
+      }
+
       const runClientAgentLoop = async () => {
         let finalAssistantContent = "";
         let activeAssistantMsgId = newAssistantMsg.id;
 
         try {
-          const finalAttachments: any[] = [];
-          if (attachmentsXmlStart !== -1) {
-            const xmlBlock = originalUserMsg.content.substring(attachmentsXmlStart);
-            const attachmentsRegex =
-              /<attachment filename="([^"]+)" original_name="([^"]+)" url="([^"]+)" type="([^"]+)" size="([^"]+)"(?: num_pages="([^"]+)")? \/>/g;
-            let match;
-            while ((match = attachmentsRegex.exec(xmlBlock)) !== null) {
-              finalAttachments.push({
-                filename: match[1],
-                original_name: match[2],
-                url: match[3],
-                type: match[4],
-                size: parseInt(match[5], 10),
-                num_pages: match[6] ? parseInt(match[6], 10) : undefined,
-              });
-            }
-          }
+          const finalAttachments: any[] = parsedAttachments;
 
           if (
             currentSessionId &&

@@ -101,6 +101,45 @@ export interface BotSocketEvent {
   messages?: Array<Record<string, unknown>>;
 }
 
+export interface ActiveStreamSnapshot {
+  stream_id: string;
+  sender_agent?: string | null;
+  thinking_steps?: ThinkingStep[];
+  thinking_start?: number;
+  content?: string;
+  status?: "thinking" | "streaming";
+}
+
+export function mergeActiveStreamIntoMessages(
+  mapped: Message[],
+  activeStream?: ActiveStreamSnapshot | null
+): Message[] {
+  if (!activeStream || !activeStream.stream_id) return mapped;
+  const alreadyCompleted = mapped.some(
+    (m) =>
+      m.id === activeStream.stream_id ||
+      (activeStream.content &&
+        m.role === "assistant" &&
+        m.content === activeStream.content &&
+        m.senderAgent === (activeStream.sender_agent || undefined))
+  );
+  if (alreadyCompleted) return mapped;
+  return [
+    ...mapped,
+    {
+      id: activeStream.stream_id,
+      role: "assistant",
+      content: activeStream.content || "",
+      senderAgent: activeStream.sender_agent || undefined,
+      status: activeStream.status || (activeStream.content ? "streaming" : "thinking"),
+      thinkingStart: activeStream.thinking_start || Date.now(),
+      thinkingSteps: Array.isArray(activeStream.thinking_steps)
+        ? activeStream.thinking_steps
+        : [],
+    },
+  ];
+}
+
 export function mapDbMessageToUi(m: Record<string, unknown>): Message {
   return {
     id: String(m.id ?? ""),
@@ -253,6 +292,20 @@ export function applyBotSocketEventToMessages(prev: Message[], data: BotSocketEv
       status: "streaming",
     };
     return copy;
+  }
+
+  if (data.type === "bot_stream_reset" && data.stream_id) {
+    const copy = [...prev];
+    const targetIdx = copy.findIndex((m) => m.id === data.stream_id);
+    if (targetIdx !== -1) {
+      copy[targetIdx] = {
+        ...copy[targetIdx],
+        content: "",
+        status: "thinking",
+      };
+      return copy;
+    }
+    return prev;
   }
 
   if (data.type === "bot_stream_done" && data.stream_id) {

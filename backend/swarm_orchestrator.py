@@ -4,6 +4,7 @@ import os
 import re
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 import httpx
@@ -15,20 +16,27 @@ from database import (
     create_agent_mission,
     create_session,
     create_user_bot,
+    ensure_bot_active_session,
     ensure_manager_bot,
     get_agent_mission,
     get_db,
     get_session,
     get_session_messages,
+    get_session_workspace,
     get_system_kilo_api_key,
     get_user_bot_by_handle,
     get_user_settings_profile,
+    increment_session_exchange_count,
     list_active_user_missions,
     list_user_bots,
     log_message,
     mark_session_has_manager,
+    mark_session_participant,
     normalize_bot_handle,
+    reset_session_exchange_count,
+    save_session_workspace,
     update_agent_mission,
+    update_session_name,
     update_user_bot,
 )
 from kilo_client import (
@@ -39,6 +47,7 @@ from kilo_client import (
 from memory_engine import recall_user
 from prompt_utils import (
     get_manager_system_prompt,
+    get_system_prompt,
     get_worker_system_prompt,
     sanitize_history_roles,
 )
@@ -50,8 +59,10 @@ MAX_CONCURRENT_MISSION_WORKERS = 8
 DEFAULT_MAX_WORKER_STEPS = 18
 MAX_INTER_AGENT_EXCHANGES = 20
 
-# Track active mission tasks cleanly for cancellation and synthesis locking
+# Track active mission tasks and live background @VoxKage session streams cleanly
 ACTIVE_MISSION_TASKS: dict[str, list[asyncio.Task]] = {}
+ACTIVE_SESSION_TASKS: dict[str, asyncio.Task] = {}
+ACTIVE_SESSION_STREAMS: dict[str, dict] = {}
 MISSION_SYNTHESIS_LOCKS: dict[str, asyncio.Lock] = {}
 
 
@@ -112,13 +123,23 @@ async def _emit_bot_stream_start(
     sender_agent: str | None,
     thinking_steps: list[dict] | None = None,
 ):
+    now_ms = int(time.time() * 1000)
+    steps_copy = [dict(s) for s in (thinking_steps or [])]
+    ACTIVE_SESSION_STREAMS[session_id] = {
+        "stream_id": stream_id,
+        "sender_agent": sender_agent,
+        "thinking_steps": steps_copy,
+        "thinking_start": now_ms,
+        "content": "",
+        "status": "thinking",
+    }
     await manager.broadcast_to_user(user_id, {
         "type": "bot_stream_start",
         "session_id": session_id,
         "stream_id": stream_id,
         "sender_agent": sender_agent,
-        "thinking_steps": [dict(s) for s in (thinking_steps or [])],
-        "thinking_start": int(time.time() * 1000),
+        "thinking_steps": steps_copy,
+        "thinking_start": now_ms,
     })
 
 
@@ -132,6 +153,9 @@ async def _emit_bot_thinking_step(
     complete_prior: bool = True,
 ):
     saved = _upsert_step(steps_acc, step_dict, complete_prior=complete_prior)
+    snap = ACTIVE_SESSION_STREAMS.get(session_id)
+    if snap and snap.get("stream_id") == stream_id:
+        snap["thinking_steps"] = [dict(s) for s in steps_acc]
     await manager.broadcast_to_user(user_id, {
         "type": "bot_thinking_step",
         "session_id": session_id,
@@ -150,12 +174,34 @@ async def _emit_bot_stream_delta(
 ):
     if not delta_text:
         return
+    snap = ACTIVE_SESSION_STREAMS.get(session_id)
+    if snap and snap.get("stream_id") == stream_id:
+        snap["content"] = (snap.get("content") or "") + delta_text
+        snap["status"] = "streaming"
     await manager.broadcast_to_user(user_id, {
         "type": "bot_stream_delta",
         "session_id": session_id,
         "stream_id": stream_id,
         "sender_agent": sender_agent,
         "content": delta_text,
+    })
+
+
+async def _emit_bot_stream_reset(
+    user_id: str,
+    session_id: str,
+    stream_id: str,
+    sender_agent: str | None = None,
+):
+    snap = ACTIVE_SESSION_STREAMS.get(session_id)
+    if snap and snap.get("stream_id") == stream_id:
+        snap["content"] = ""
+        snap["status"] = "thinking"
+    await manager.broadcast_to_user(user_id, {
+        "type": "bot_stream_reset",
+        "session_id": session_id,
+        "stream_id": stream_id,
+        "sender_agent": sender_agent,
     })
 
 
@@ -172,6 +218,9 @@ async def _emit_bot_stream_done(
     for s in steps_acc:
         if s.get("status") == "pending":
             s["status"] = "success"
+    snap = ACTIVE_SESSION_STREAMS.get(session_id)
+    if snap and snap.get("stream_id") == stream_id:
+        ACTIVE_SESSION_STREAMS.pop(session_id, None)
     payload: dict = {
         "type": "bot_stream_done",
         "session_id": session_id,
@@ -395,9 +444,10 @@ async def _call_kilo_chat(
     on_token=None,
     on_reasoning=None,
     meta_out: dict | None = None,
+    use_semaphore: bool = True,
 ) -> tuple[str, list[dict]]:
     """
-    Executes one completion turn against Kilo AI Gateway inside SWARM_LLM_SEMAPHORE(4)
+    Executes one completion turn against Kilo AI Gateway (optionally inside SWARM_LLM_SEMAPHORE)
     with HTTP 429 exponential backoff retries, live reasoning/token callbacks, and kilo-auto/free fallback.
     """
     from agent_loop import get_variant_overrides, parse_dsml_tool_calls
@@ -433,7 +483,8 @@ async def _call_kilo_chat(
             emitted_visible_len = 0
             last_reasoning_emit = 0.0
             try:
-                async with SWARM_LLM_SEMAPHORE:
+                guard = SWARM_LLM_SEMAPHORE if use_semaphore else nullcontext()
+                async with guard:
                     async with httpx.AsyncClient(http2=False, timeout=timeout) as client:
                         async with client.stream(
                             "POST",
@@ -533,7 +584,7 @@ async def _call_kilo_chat(
     raise RuntimeError(f"Kilo AI completion failed across models: {last_err}")
 
 
-def _build_mcp_context_and_tools(user_id: str) -> tuple[str, list[dict]]:
+def _build_mcp_context_and_tools(user_id: str, rich: bool = False, skip_tools: bool = False) -> tuple[str, list[dict]]:
     mcp_info = ""
     mcp_tools: list[dict] = []
     try:
@@ -543,29 +594,79 @@ def _build_mcp_context_and_tools(user_id: str) -> tuple[str, list[dict]]:
             mcp_info = "\n--- ACTIVE MCP CONNECTIONS ---\n"
             for provider, conn in connections.items():
                 if provider == "gmail":
-                    mcp_info += "- Gmail is connected via OAuth ('gmail__search_threads', 'gmail__get_thread', 'gmail__create_draft', 'gmail__list_drafts').\n"
+                    if rich:
+                        mcp_info += (
+                            "- Gmail is connected and fully authenticated via OAuth.\n"
+                            "  You MUST use the 'gmail__search_threads', 'gmail__get_thread', 'gmail__create_draft', 'gmail__list_drafts', and 'gmail__list_labels' tools to access and manage the user's mailbox.\n"
+                            "  Do not claim you cannot access emails, do not ask the user for passwords/credentials, and do not suggest opening a browser/laptop client; execute the tools directly.\n"
+                        )
+                    else:
+                        mcp_info += "- Gmail is connected via OAuth ('gmail__search_threads', 'gmail__get_thread', 'gmail__create_draft', 'gmail__list_drafts').\n"
                     from mcp_servers.gmail.gmail_mcp import GMAIL_TOOLS
                     t_list = GMAIL_TOOLS
                 elif provider in ("microsoft_word", "word"):
-                    mcp_info += "- Microsoft Word MCP is connected.\n"
+                    if rich:
+                        mcp_info += (
+                            "- Microsoft Word (VoxKage Custom MCP) is connected.\n"
+                            "  You MUST use 'microsoft_word__create_word_document', 'microsoft_word__edit_word_document', 'microsoft_word__get_word_document', and 'microsoft_word__export_word_document' tools to create, view, edit, and export formatted .docx Word documents.\n"
+                            "  Do not claim you cannot create or edit Word documents; call the Microsoft Word tools directly.\n"
+                            "  DOCUMENT DESIGN: You have full creative freedom over typography (e.g. 'Georgia', 'Calibri', 'Arial', 'Garamond', 'Times New Roman'), color schemes, structure, and layout. Tables are optional (only include when tabular data is needed).\n"
+                            "  MATH FORMULAS: Format all formulas and mathematical symbols in LaTeX notation: use '$$ equation $$' for standalone display equations, and ALWAYS enclose inline math, variables, and table cell equations in single dollar signs like '$E=mc^2$', '$c$', '$\\hbar$', '$i\\hbar\\frac{\\partial}{\\partial t}\\Psi=\\hat{H}\\Psi$'.\n"
+                            "  WORKFLOW: After calling create_word_document, ALWAYS call get_word_document with the same doc_id to verify all sections were properly stored, then report to the user exactly what was created.\n"
+                            "  Always mention the exact filename (doc_id + '.docx') in your response so the artifact panel can detect and display it.\n"
+                        )
+                    else:
+                        mcp_info += "- Microsoft Word MCP is connected.\n"
                     from word_mcp import WORD_TOOLS
                     t_list = WORD_TOOLS
                 else:
                     mcp_info += f"- {provider.title()} is connected.\n"
                     t_list = conn.get("tools") if isinstance(conn.get("tools"), list) and conn["tools"] and isinstance(conn["tools"][0], dict) else []
 
-                for t in t_list:
-                    mcp_tools.append({
-                        "type": "function",
-                        "function": {
-                            "name": f"{provider}__{t['name']}",
-                            "description": f"[{provider.upper()} MCP] {t['description']}",
-                            "parameters": t.get("inputSchema") or {"type": "object", "properties": {}},
-                        },
-                    })
+                if not skip_tools:
+                    for t in t_list:
+                        mcp_tools.append({
+                            "type": "function",
+                            "function": {
+                                "name": f"{provider}__{t['name']}",
+                                "description": f"[{provider.upper()} MCP] {t['description']}",
+                                "parameters": t.get("inputSchema") or {"type": "object", "properties": {}},
+                            },
+                        })
     except Exception as e:
         print(f"[-] Swarm MCP inspection warning: {e}")
     return mcp_info, mcp_tools
+
+
+PEER_MESSAGE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "message_peer_bot",
+        "description": (
+            "Send a direct async message or inquiry to '@VoxKage', '@Manager', or any sibling active bot "
+            "(permanent or temporary) in the shared session (subject to strict 20-exchange limit). "
+            "Set expect_reply=true when you need the target entity to wake up asynchronously and reply in this thread."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target_handle": {
+                    "type": "string",
+                    "description": "Target handle such as '@VoxKage', '@Manager', or a sibling '@BotHandle'.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Concise coordination message, handoff, or question.",
+                },
+                "expect_reply": {
+                    "type": "boolean",
+                    "description": "If true, asynchronously wakes the target agent to answer back in this thread (up to 20 total exchanges).",
+                },
+            },
+            "required": ["target_handle", "message"],
+        },
+    },
+}
 
 
 MANAGER_ONLY_TOOLS = [
@@ -660,6 +761,7 @@ MANAGER_ONLY_TOOLS = [
             },
         },
     },
+    PEER_MESSAGE_TOOL,
 ]
 
 LAUNCH_SWARM_MISSION_TOOL = {
@@ -685,7 +787,10 @@ LAUNCH_SWARM_MISSION_TOOL = {
     },
 }
 
-MANAGER_CONTROL_TOOLS = MANAGER_ONLY_TOOLS[-2:] + [LAUNCH_SWARM_MISSION_TOOL]
+MANAGER_CONTROL_TOOLS = [
+    t for t in MANAGER_ONLY_TOOLS
+    if t["function"]["name"] in ("inspect_bots_status", "cancel_active_missions")
+] + [LAUNCH_SWARM_MISSION_TOOL, PEER_MESSAGE_TOOL]
 
 
 def _build_sources_tag_from_list(sources: list[dict]) -> str | None:
@@ -869,22 +974,422 @@ WORKER_COORDINATION_TOOLS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "message_peer_bot",
-            "description": "Send a brief coordination question or data handoff to another active worker bot on this mission or @Manager (subject to strict 20-message exchange limit).",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "target_handle": {"type": "string", "description": "Peer bot handle such as '@Verifier' or '@Manager'."},
-                    "message": {"type": "string", "description": "Concise coordination message or question."},
-                },
-                "required": ["target_handle", "message"],
-            },
-        },
-    },
+    PEER_MESSAGE_TOOL,
 ]
+
+
+async def _extract_attachments_for_prompt(
+    session_id: str,
+    attachments: list | None,
+    model_key: str,
+) -> tuple[str, str]:
+    """Returns (extracted_context_header, attachments_xml_block) matching /prepare."""
+    if not attachments:
+        return "", ""
+    enriched_parts: list[str] = []
+    xml_parts = ["<attachments>"]
+    for att in attachments:
+        if not isinstance(att, dict):
+            continue
+        fn = str(att.get("filename") or "")
+        on = str(att.get("original_name") or fn)
+        url = str(att.get("url") or "")
+        tp = str(att.get("type") or "")
+        sz = str(att.get("size") or 0)
+        pg = str(att.get("num_pages") or "")
+        xml_parts.append(
+            f'  <attachment filename="{fn.replace(chr(34), "&quot;")}" '
+            f'original_name="{on.replace(chr(34), "&quot;")}" '
+            f'url="{url.replace(chr(34), "&quot;")}" '
+            f'type="{tp.replace(chr(34), "&quot;")}" '
+            f'size="{sz}" num_pages="{pg}" />'
+        )
+        if fn:
+            fpath = os.path.join("uploads", str(session_id), fn)
+            if not os.path.exists(fpath):
+                fpath = os.path.join("uploads", fn)
+            if os.path.exists(fpath):
+                try:
+                    from rag_parser import extract_text_async
+                    extracted = await extract_text_async(fpath, model=model_key)
+                    enriched_parts.append(
+                        f"--- ATTACHED FILE: {on} ---\n"
+                        f"{extracted}\n"
+                        f"--------------------------------------"
+                    )
+                except Exception as extract_err:
+                    print(f"Error extracting attachment {fn}: {extract_err}")
+    xml_parts.append("</attachments>")
+    return "\n\n".join(enriched_parts), "\n".join(xml_parts)
+
+
+def _sync_code_and_word_fences(
+    content: str,
+    created_files: dict[str, str],
+    deleted_files: list[str],
+    tool_results_raw: list[str] | None = None,
+) -> str:
+    """Upserts created/updated code & Word fences and removes deleted files consistently with /log."""
+    updated = content or ""
+    for del_name in deleted_files or []:
+        if not del_name:
+            continue
+        pat = re.compile(rf"```[^\n]*\s+{re.escape(del_name)}\r?\n[\s\S]*?```\n*", re.IGNORECASE)
+        updated = pat.sub("", updated).strip()
+
+    for fname, fcode in (created_files or {}).items():
+        if not fname or not fcode:
+            continue
+        ext = fname.split(".")[-1].lower() if "." in fname else "txt"
+        lang_tag = (
+            "html" if ext == "html"
+            else "css" if ext == "css"
+            else "python" if ext == "py"
+            else "javascript" if ext in ("js", "jsx")
+            else "typescript" if ext in ("ts", "tsx")
+            else ext
+        )
+        block = f"```{lang_tag} {fname}\n{fcode}\n```"
+        existing_pat = re.compile(rf"```{re.escape(lang_tag)}\s+{re.escape(fname)}\r?\n[\s\S]*?```")
+        if existing_pat.search(updated):
+            updated = existing_pat.sub(lambda _: block, updated, count=1)
+        else:
+            updated = (updated.rstrip() + f"\n\n{block}").strip()
+
+    for raw_res in tool_results_raw or []:
+        try:
+            parsed = json.loads(raw_res or "{}")
+            art = parsed.get("artifact") if isinstance(parsed, dict) else None
+            if art and art.get("type") == "word" and art.get("name") and art.get("content"):
+                wname = str(art["name"])
+                wcontent = str(art["content"])
+                wblock = f"```word {wname}\n{wcontent}\n```"
+                wpat = re.compile(rf"```word\s+{re.escape(wname)}\r?\n[\s\S]*?```")
+                if wpat.search(updated):
+                    updated = wpat.sub(lambda _: wblock, updated, count=1)
+                else:
+                    updated = (updated.rstrip() + f"\n\n{wblock}").strip()
+        except Exception:
+            pass
+    return updated
+
+
+async def build_voxkage_turn_payload(
+    session_id: str,
+    user_id: str,
+    query: str,
+    attachments: list | None = None,
+    model: str = "Auto Free",
+    variant: str = "Max",
+    skip_tools: bool = False,
+    plan_mode: bool = False,
+    editing_file: str | None = None,
+    target_agent: str | None = None,
+    client_time: str | None = None,
+    log_user_msg: bool = True,
+) -> dict:
+    """Shared context/prompt/tool builder used by both /prepare and durable background @VoxKage runs."""
+    from agent_loop import get_variant_overrides
+
+    clean_query = (query or "").strip()
+    raw_target = (target_agent or "").strip().lstrip("@").lower()
+    if raw_target == "manager" or re.search(r"(?:^|[\s\u00A0])@Manager\b", clean_query, re.IGNORECASE):
+        responding_agent = "@Manager"
+    else:
+        responding_agent = None
+
+    ctx_header, xml_block = await _extract_attachments_for_prompt(session_id, attachments or [], model)
+    model_query = f"{ctx_header}\n\nUser Question:\n{clean_query}" if ctx_header else clean_query
+    db_content = f"{clean_query}\n\n{xml_block}" if xml_block else clean_query
+
+    messages_history, soul_context, workspace, mcp_bundle = await asyncio.gather(
+        asyncio.to_thread(get_session_messages, session_id),
+        asyncio.to_thread(recall_user, user_id, ""),
+        asyncio.to_thread(get_session_workspace, session_id, user_id),
+        asyncio.to_thread(_build_mcp_context_and_tools, user_id, True, skip_tools),
+    )
+    mcp_info, mcp_tools = mcp_bundle
+
+    if log_user_msg:
+        await asyncio.to_thread(log_message, session_id, "user", db_content)
+        await asyncio.to_thread(reset_session_exchange_count, session_id, user_id)
+    if responding_agent == "@Manager":
+        await asyncio.to_thread(mark_session_has_manager, session_id, user_id)
+
+    current_time_str = client_time or datetime.now().strftime("%A, %B %d, %Y, %I:%M:%S %p")
+    system_prompt = get_manager_system_prompt() if responding_agent == "@Manager" else get_system_prompt()
+
+    ws_files = (workspace or {}).get("files") or {}
+    workspace_context = ""
+    if ws_files or editing_file:
+        ws_lines = ["\n--- LOCKED SESSION CODEBASE WORKSPACE ---"]
+        if ws_files:
+            ws_lines.append("These files are permanently saved in this chat session. Use list_code_files / read_code_file / search_code_files / update_code_file / rename_code_file / delete_code_file instead of recreating them:")
+            for fn, meta in ws_files.items():
+                code_str = meta.get("code") or ""
+                line_count = len(code_str.splitlines())
+                ver = meta.get("version", 1)
+                v_syntax = "syntax-ok" if meta.get("verified") else "unverified"
+                v_runtime = "preview-ok" if meta.get("runtime_verified") else "preview-pending"
+                ws_lines.append(f"- {fn} ({line_count} lines, v{ver}, {v_syntax}, {v_runtime})")
+        else:
+            ws_lines.append("Workspace currently has no files yet.")
+        if editing_file:
+            ws_lines.append(f"ACTIVE EDIT TARGET SELECTED BY USER: {editing_file}. Modify this file (and any linked CSS/JS files cleanly), then verify syntax & preview before finishing.")
+        workspace_context = "\n".join(ws_lines) + "\n"
+
+    system_prompt += (
+        f"\n\n--- DYNAMIC SESSION CONTEXT ---\n"
+        f"The current local date and time is {current_time_str}. Use this exact timestamp when answering any queries. Never guess the time.\n"
+        f"{workspace_context}"
+        f"{mcp_info}"
+        f"--- USER SOUL PROFILE MEMORIES ---\n{soul_context}\n\n"
+    )
+
+    if plan_mode:
+        system_prompt += (
+            "\n\n--- PLAN MODE ACTIVE ---\n"
+            "The user has selected PLAN MODE. Your response MUST be a clear, comprehensive implementation plan only.\n\n"
+            "STRICT RULES FOR PLAN GENERATION:\n"
+            "1. RESEARCH QUERIES: Do NOT execute web_search, web_fetch, or external search tools during plan generation. Outline what topics, search queries, and tools VoxKage will use during the execution phase instead.\n"
+            "2. EXISTING CODE QUERIES: You MAY inspect/read existing files to analyze codebase structure, but do NOT edit, write, or modify any files during plan generation.\n"
+            "3. FRESH PROJECT / FEATURE IDEAS: Outline the full architecture, file structure, component hierarchy, tech stack, and step-by-step build strategy.\n\n"
+            "MANDATORY FORMAT:\n"
+            "- Wrap your ENTIRE plan output inside <plan title=\"Display Title of the Plan\">...</plan> XML tags.\n"
+            "- Inside <plan>, use clean Markdown: ## Headings, ### Subheadings, bullet lists, numbered steps, and formatted markdown tables.\n"
+            "- Do NOT output <task_list> tags during Plan Mode. (Task lists are created when the user clicks Proceed in Work Mode).\n"
+            "Never skip the <plan title=\"...\"> tags.\n"
+        )
+    else:
+        system_prompt += (
+            "\n\n--- WORK MODE ACTIVE ---\n"
+            "You are in WORK MODE. Execute tasks directly using tool calls and clear answers.\n"
+            "Do NOT output <plan> or implementation plan tags in Work Mode.\n"
+            "If the user message begins with [PROCEED: ...] or asks to create or execute a todo list:\n"
+            "1. Output a concise <task_list> block at the beginning of your first response (or call 'update_task_list' with 'tasks'):\n"
+            "   <task_list>\n"
+            "   - [ ] Task 1: Concise summary\n"
+            "   - [ ] Task 2: Concise summary\n"
+            "   - [ ] Task 3: Concise summary\n"
+            "   </task_list>\n"
+            "2. As you finish each task or phase, call 'update_task_list(completed_tasks=[...], current_task=...)' with the 1-based task numbers just completed so the live todo list ticks off in real time before you move to the next task.\n"
+            "3. Before delivering your final summary, call 'update_task_list' marking all remaining tasks completed.\n"
+        )
+
+    messages = [{"role": "system", "content": system_prompt}]
+    hist_slice = messages_history
+    if not log_user_msg and hist_slice and hist_slice[-1].get("role") == "user":
+        last_u = (hist_slice[-1].get("content") or "").strip()
+        if clean_query and last_u.startswith(clean_query[:60]):
+            hist_slice = hist_slice[:-1]
+
+    formatted_history = [
+        {"role": m["role"], "content": m["content"], "sender_agent": m.get("sender_agent")}
+        for m in hist_slice
+    ]
+    for m in sanitize_history_roles(formatted_history, responding_agent=responding_agent):
+        messages.append({"role": m["role"], "content": m["content"]})
+    messages.append({"role": "user", "content": model_query})
+
+    model_id = await get_kilo_model_dynamic(model)
+    tools_list = None if skip_tools else (TOOLS_SCHEMA + [PEER_MESSAGE_TOOL] + mcp_tools)
+    return {
+        "model": model_id,
+        "messages": messages,
+        "tools": tools_list,
+        "variant_overrides": get_variant_overrides(variant),
+        "responding_agent": responding_agent,
+        "workspace": workspace,
+        "db_content": db_content,
+    }
+
+
+async def _handle_inter_agent_message(
+    user_id: str,
+    sender_handle: str,
+    target_handle: str,
+    peer_msg: str,
+    expect_reply: bool = False,
+    session_id: str | None = None,
+    origin_session_id: str | None = None,
+    mission_id: str | None = None,
+    model_choice: str = "Auto Free",
+    variant: str = "Max",
+    depth: int = 0,
+) -> dict:
+    """Routes inter-agent messages (@VoxKage, @Manager, or sibling @Bots) with strict 20-exchange cap & async wakeups."""
+    clean_msg = (peer_msg or "").strip()
+    if not clean_msg:
+        return {"status": "error", "error": "Message cannot be empty."}
+
+    target_h = normalize_bot_handle(target_handle or "@Manager")
+    if depth >= MAX_INTER_AGENT_EXCHANGES:
+        return {
+            "status": "limit_reached",
+            "error": f"Inter-agent exchange cap ({MAX_INTER_AGENT_EXCHANGES} messages) reached. Finalize your findings now.",
+        }
+
+    thread_sid = origin_session_id or session_id
+    ex_count = 0
+    if mission_id:
+        mission_doc = await asyncio.to_thread(get_agent_mission, mission_id)
+        ex_count = int((mission_doc or {}).get("exchange_count") or 0)
+        max_ex = int((mission_doc or {}).get("max_exchanges") or MAX_INTER_AGENT_EXCHANGES)
+        if ex_count >= max_ex:
+            return {
+                "status": "limit_reached",
+                "error": f"Inter-agent exchange cap ({max_ex} messages) reached. Finalize your findings immediately.",
+            }
+        ex_count += 1
+        await asyncio.to_thread(update_agent_mission, mission_id, {"exchange_count": ex_count})
+    elif thread_sid:
+        ex_count = await asyncio.to_thread(increment_session_exchange_count, thread_sid, user_id)
+        if ex_count > MAX_INTER_AGENT_EXCHANGES:
+            return {
+                "status": "limit_reached",
+                "error": f"Inter-agent exchange cap ({MAX_INTER_AGENT_EXCHANGES} messages) reached. Wrap up immediately without pinging further.",
+            }
+
+    remaining = max(0, MAX_INTER_AGENT_EXCHANGES - ex_count)
+    target_lower = target_h.lstrip("@").lower()
+    wake_started = False
+
+    if target_lower == "voxkage":
+        target_thread = thread_sid
+        if target_thread:
+            if expect_reply:
+                handoff_row = await asyncio.to_thread(
+                    log_message,
+                    target_thread,
+                    "assistant",
+                    f"@VoxKage — {clean_msg}",
+                    None if sender_handle.lower() == "@voxkage" else sender_handle,
+                )
+                await _emit_bot_message_appended(user_id, target_thread, handoff_row)
+                task = asyncio.create_task(
+                    run_voxkage_background_turn(
+                        user_id=user_id,
+                        session_id=target_thread,
+                        user_message=f"[Message from {sender_handle}]: {clean_msg}",
+                        model_override=model_choice,
+                        variant=variant,
+                        skip_user_log=True,
+                        depth=depth + 1,
+                    )
+                )
+                ACTIVE_SESSION_TASKS[target_thread] = task
+                wake_started = True
+            elif session_id != target_thread:
+                row = await asyncio.to_thread(
+                    log_message,
+                    target_thread,
+                    "assistant",
+                    f"[{sender_handle} -> @VoxKage]:\n{clean_msg}",
+                    None if sender_handle.lower() == "@voxkage" else sender_handle,
+                )
+                await _emit_bot_message_appended(user_id, target_thread, row)
+        return {
+            "status": "delivered",
+            "target": "@VoxKage",
+            "woke_target": wake_started,
+            "exchange_count": ex_count,
+            "remaining": remaining,
+        }
+
+    if target_lower == "manager":
+        target_thread = thread_sid
+        if target_thread:
+            await asyncio.to_thread(mark_session_has_manager, target_thread, user_id)
+            if expect_reply:
+                handoff_row = await asyncio.to_thread(
+                    log_message,
+                    target_thread,
+                    "assistant",
+                    f"@Manager — {clean_msg}",
+                    None if sender_handle.lower() == "@voxkage" else sender_handle,
+                )
+                await _emit_bot_message_appended(user_id, target_thread, handoff_row)
+                asyncio.create_task(
+                    run_manager_peer_turn(
+                        user_id=user_id,
+                        session_id=target_thread,
+                        prompt=f"[Message from {sender_handle}]: {clean_msg}",
+                        model_override=model_choice,
+                        variant=variant,
+                        depth=depth + 1,
+                    )
+                )
+                wake_started = True
+            else:
+                mgr_bot = await asyncio.to_thread(ensure_manager_bot, user_id)
+                mgr_sid = await asyncio.to_thread(ensure_bot_active_session, user_id, mgr_bot, "@Manager Direct Chat")
+                if mgr_sid and mgr_sid != session_id:
+                    await asyncio.to_thread(
+                        log_message,
+                        mgr_sid,
+                        "assistant",
+                        f"[Message from {sender_handle}]:\n{clean_msg}",
+                        None if sender_handle.lower() == "@voxkage" else sender_handle,
+                    )
+                    await _broadcast_session_messages(user_id, mgr_sid)
+        return {
+            "status": "delivered",
+            "target": "@Manager",
+            "woke_target": wake_started,
+            "exchange_count": ex_count,
+            "remaining": remaining,
+        }
+
+    peer_bot = await asyncio.to_thread(get_user_bot_by_handle, user_id, target_h)
+    if not peer_bot:
+        return {"status": "error", "error": f"Bot {target_h} does not exist."}
+
+    if expect_reply:
+        if peer_bot.get("status") == "working":
+            return {"status": "busy", "error": f"{peer_bot['handle']} is currently busy working."}
+        target_thread = thread_sid or await asyncio.to_thread(ensure_bot_active_session, user_id, peer_bot, f"{peer_bot['handle']} Workspace")
+        if target_thread:
+            await asyncio.to_thread(mark_session_participant, target_thread, user_id, peer_bot["handle"])
+            handoff_row = await asyncio.to_thread(
+                log_message,
+                target_thread,
+                "assistant",
+                f"{peer_bot['handle']} — {clean_msg}",
+                None if sender_handle.lower() == "@voxkage" else sender_handle,
+            )
+            await _emit_bot_message_appended(user_id, target_thread, handoff_row)
+            asyncio.create_task(
+                run_direct_bot_reply(
+                    user_id=user_id,
+                    bot_id=peer_bot["id"],
+                    user_message=f"[Message from {sender_handle}]: {clean_msg}",
+                    model_override=peer_bot.get("assigned_model") or model_choice,
+                    variant=variant,
+                    session_id=target_thread,
+                    origin_session_id=origin_session_id,
+                    skip_user_log=True,
+                    depth=depth + 1,
+                )
+            )
+            wake_started = True
+    elif peer_bot.get("active_session_id"):
+        peer_sid = await asyncio.to_thread(ensure_bot_active_session, user_id, peer_bot, f"{peer_bot['handle']} Workspace")
+        await asyncio.to_thread(
+            log_message,
+            peer_sid,
+            "assistant",
+            f"[Message from {sender_handle}]:\n{clean_msg}",
+            None if sender_handle.lower() == "@voxkage" else sender_handle,
+        )
+        await _broadcast_session_messages(user_id, peer_sid)
+
+    return {
+        "status": "delivered",
+        "target": peer_bot["handle"],
+        "woke_target": wake_started,
+        "exchange_count": ex_count,
+        "remaining": remaining,
+    }
 
 
 async def _send_offline_gmail_report(user_id: str, mission_goal: str, report_text: str):
@@ -1160,11 +1665,9 @@ async def _run_worker_agent_loop(
         if not bot:
             return
 
-        worker_session_id = bot.get("active_session_id")
-        if not worker_session_id:
-            sess = await asyncio.to_thread(create_session, user_id, f"{bot_handle} Task", bot_handle)
-            worker_session_id = sess["id"]
-            await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"active_session_id": worker_session_id})
+        worker_session_id = await asyncio.to_thread(
+            ensure_bot_active_session, user_id, bot, f"{bot_handle} Task"
+        )
 
         await _emit_bot_stream_start(user_id, worker_session_id, worker_stream_id, bot_handle, worker_steps)
 
@@ -1416,36 +1919,23 @@ async def _run_worker_agent_loop(
                         "content": out_payload,
                     })
                 elif fn == "message_peer_bot":
-                    mission_doc = await asyncio.to_thread(get_agent_mission, mission_id)
-                    ex_count = int((mission_doc or {}).get("exchange_count") or 0)
-                    max_ex = int((mission_doc or {}).get("max_exchanges") or MAX_INTER_AGENT_EXCHANGES)
-                    if ex_count >= max_ex:
-                        out_str = json.dumps({
-                            "status": "limit_reached",
-                            "error": f"Inter-agent exchange cap ({max_ex} messages) reached. Finalize your findings immediately.",
-                        })
-                        step_done = {**step_obj, "status": "failed"}
-                    else:
-                        await asyncio.to_thread(update_agent_mission, mission_id, {"exchange_count": ex_count + 1})
-                        target_h = normalize_bot_handle(args.get("target_handle") or "@Manager")
-                        peer_msg = str(args.get("message") or "").strip()
-                        peer_bot = await asyncio.to_thread(get_user_bot_by_handle, user_id, target_h)
-                        if peer_bot and peer_bot.get("active_session_id"):
-                            await asyncio.to_thread(
-                                log_message,
-                                peer_bot["active_session_id"],
-                                "assistant",
-                                f"[Message from {bot_handle}]:\n{peer_msg}",
-                                bot_handle,
-                            )
-                            await _broadcast_session_messages(user_id, peer_bot["active_session_id"])
-                        out_str = json.dumps({
-                            "status": "delivered",
-                            "target": target_h,
-                            "exchange_count": ex_count + 1,
-                            "remaining": max_ex - (ex_count + 1),
-                        })
-                        step_done = {**step_obj, "status": "success"}
+                    res_peer = await _handle_inter_agent_message(
+                        user_id=user_id,
+                        sender_handle=bot_handle,
+                        target_handle=args.get("target_handle") or "@Manager",
+                        peer_msg=str(args.get("message") or ""),
+                        expect_reply=bool(args.get("expect_reply")),
+                        session_id=worker_session_id,
+                        origin_session_id=origin_session_id,
+                        mission_id=mission_id,
+                        model_choice=model_choice,
+                        variant=user_selected_variant,
+                    )
+                    out_str = json.dumps(res_peer)
+                    step_done = {
+                        **step_obj,
+                        "status": "failed" if res_peer.get("status") in ("error", "limit_reached") else "success",
+                    }
                     await _emit_bot_thinking_step(user_id, worker_session_id, worker_stream_id, step_done, worker_steps, sender_agent=bot_handle, complete_prior=False)
                     tool_results.append({
                         "role": "tool",
@@ -2106,6 +2596,24 @@ async def run_manager_mission_orchestrator(
                         "tool_call_id": tc_id,
                         "content": json.dumps(cancel_res),
                     })
+                elif fn == "message_peer_bot":
+                    peer_res = await _handle_inter_agent_message(
+                        user_id=user_id,
+                        sender_handle="@Manager",
+                        target_handle=args.get("target_handle") or "@VoxKage",
+                        peer_msg=str(args.get("message") or ""),
+                        expect_reply=bool(args.get("expect_reply")),
+                        session_id=origin_session_id,
+                        origin_session_id=origin_session_id,
+                        mission_id=mission_id,
+                        model_choice=model_key,
+                        variant=variant,
+                    )
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": json.dumps(peer_res),
+                    })
                 else:
                     tool_results.append({
                         "role": "tool",
@@ -2211,11 +2719,9 @@ async def run_manager_mission_orchestrator(
                         "todos": w_todos,
                     },
                 )
-                w_sid = w_bot.get("active_session_id")
-                if not w_sid:
-                    new_w_sess = await asyncio.to_thread(create_session, user_id, f"{w_handle} Workspace", w_handle)
-                    w_sid = new_w_sess["id"]
-                    await asyncio.to_thread(update_user_bot, user_id, w_bot["id"], {"active_session_id": w_sid})
+                w_sid = await asyncio.to_thread(
+                    ensure_bot_active_session, user_id, w_bot, f"{w_handle} Workspace"
+                )
 
                 await asyncio.to_thread(
                     log_message,
@@ -2421,47 +2927,104 @@ async def run_direct_bot_reply(
     model_override: str | None = None,
     variant: str = "Max",
     attachments: list | None = None,
-):
-    """Handles a direct conversation turn with an idle permanent custom bot."""
+    session_id: str | None = None,
+    origin_session_id: str | None = None,
+    skip_user_log: bool = False,
+    stagger_index: int = 0,
+    depth: int = 0,
+) -> str:
+    """Handles a direct async conversation turn with a custom permanent bot (in its own sessions OR directly inside a Home thread)."""
     from database import get_user_bot
     from agent_loop import execute_tool_call_v2
 
+    if stagger_index > 0:
+        await asyncio.sleep(min(stagger_index * 0.6, 3.0))
+
     bot = await asyncio.to_thread(get_user_bot, user_id, bot_id)
     bot_handle = bot["handle"]
-    worker_session_id = bot.get("active_session_id")
+    is_shared_home_thread = bool(origin_session_id and session_id == origin_session_id)
+    worker_session_id = None
+    if session_id:
+        try:
+            await asyncio.to_thread(get_session, session_id, user_id)
+            worker_session_id = session_id
+        except Exception:
+            worker_session_id = None
+
     if not worker_session_id:
-        sess = await asyncio.to_thread(create_session, user_id, f"{bot_handle} Direct Chat", bot_handle)
-        worker_session_id = sess["id"]
+        worker_session_id = await asyncio.to_thread(
+            ensure_bot_active_session, user_id, bot, f"{bot_handle} Direct Chat"
+        )
+    elif not is_shared_home_thread and worker_session_id != bot.get("active_session_id"):
         await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"active_session_id": worker_session_id})
 
-    await asyncio.to_thread(log_message, worker_session_id, "user", user_message)
+    if is_shared_home_thread or origin_session_id:
+        await asyncio.to_thread(mark_session_participant, worker_session_id, user_id, bot_handle)
+
+    clean_query = (user_message or "").strip()
+    max_steps = int(bot.get("max_steps") or DEFAULT_MAX_WORKER_STEPS)
+    chosen_model = bot.get("assigned_model") or model_override or "Auto Free"
+    ctx_header, xml_block = await _extract_attachments_for_prompt(worker_session_id, attachments or [], chosen_model)
+    model_user_query = f"{ctx_header}\n\nUser Question:\n{clean_query}" if ctx_header else clean_query
+    db_content = f"{clean_query}\n\n{xml_block}" if xml_block else clean_query
+
+    if not skip_user_log:
+        await asyncio.to_thread(log_message, worker_session_id, "user", db_content)
+        await asyncio.to_thread(reset_session_exchange_count, worker_session_id, user_id)
+        try:
+            sess_meta = await asyncio.to_thread(get_session, worker_session_id, user_id)
+            sname = (sess_meta or {}).get("name") or ""
+            if sname in ("New Chat", f"{bot_handle} Direct Chat") and len(clean_query) >= 2:
+                short_title = (clean_query[:42] + "...") if len(clean_query) > 42 else clean_query
+                await asyncio.to_thread(update_session_name, worker_session_id, user_id, short_title)
+                await manager.broadcast_to_user(user_id, {
+                    "type": "rename",
+                    "session_id": worker_session_id,
+                    "name": short_title,
+                })
+        except Exception:
+            pass
+
     await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"status": "working", "step_count": 0, "unread_count": 0})
     await _broadcast_session_messages(user_id, worker_session_id)
     await _broadcast_bots_snapshot(user_id)
 
-    max_steps = int(bot.get("max_steps") or DEFAULT_MAX_WORKER_STEPS)
-    chosen_model = bot.get("assigned_model") or model_override or "Auto Free"
     history = await asyncio.to_thread(get_session_messages, worker_session_id)
     soul_context = await asyncio.to_thread(recall_user, user_id, "")
-    mcp_info, mcp_tools = await asyncio.to_thread(_build_mcp_context_and_tools, user_id)
+    workspace = await asyncio.to_thread(get_session_workspace, worker_session_id, user_id)
+    mcp_info, mcp_tools = await asyncio.to_thread(_build_mcp_context_and_tools, user_id, True, False)
 
+    thread_role_note = (
+        f"You were directly addressed in a multi-agent workspace thread (alongside VoxKage / @Manager / sibling bots). "
+        f"Reply concisely in your own persona ({bot_handle}). You can communicate asynchronously with '@VoxKage', '@Manager', or sibling '@BotHandles' via 'message_peer_bot(..., expect_reply=true)' up to the 20-exchange cap.\n"
+        if is_shared_home_thread
+        else f"You are currently speaking directly with the user in your VoxBots room. Follow their instructions faithfully. You may also ping '@VoxKage', '@Manager', or sibling bots via 'message_peer_bot(..., expect_reply=true)' if collaboration is needed.\n"
+    )
     sys_prompt = (
         f"{get_worker_system_prompt(bot_handle, bot.get('instructions') or '', max_steps=max_steps)}\n"
-        "You are currently speaking directly with the user in your VoxBots room. Follow their instructions faithfully.\n"
+        f"{thread_role_note}"
         f"{mcp_info}\n--- USER SOUL PROFILE MEMORIES ---\n{soul_context}\n"
     )
 
-    formatted_hist = sanitize_history_roles(history[:-1] if history and history[-1].get("role") == "user" else history)
+    hist_slice = history
+    if not skip_user_log and hist_slice and hist_slice[-1].get("role") == "user":
+        hist_slice = hist_slice[:-1]
+    elif skip_user_log and hist_slice and hist_slice[-1].get("role") == "user":
+        last_u = (hist_slice[-1].get("content") or "").strip()
+        if clean_query and last_u.startswith(clean_query[:60]):
+            hist_slice = hist_slice[:-1]
+
+    formatted_hist = sanitize_history_roles(hist_slice, responding_agent=bot_handle)
     messages: list[dict] = [{"role": "system", "content": sys_prompt}]
     messages.extend(formatted_hist[-14:])
-    messages.append({"role": "user", "content": user_message})
+    messages.append({"role": "user", "content": model_user_query})
 
     all_tools = TOOLS_SCHEMA + WORKER_COORDINATION_TOOLS + mcp_tools
     current_todos = bot.get("todos") or []
     tool_context = {
         "web_search_called": False,
         "consulted_sources": [],
-        "workspace": {"files": {}, "deleted": []},
+        "workspace": workspace or {"files": {}, "deleted": []},
         "_workspace_lock": asyncio.Lock(),
     }
 
@@ -2473,6 +3036,9 @@ async def run_direct_bot_reply(
     final_reply = ""
     streamed_direct = False
     refusal_retried = False
+    accumulated_created_files: dict[str, str] = {}
+    accumulated_deleted_files: list[str] = []
+    raw_tool_outputs_for_word: list[str] = []
     try:
         for step in range(1, max_steps + 1):
             await asyncio.to_thread(update_user_bot, user_id, bot["id"], {"step_count": step})
@@ -2482,6 +3048,7 @@ async def run_direct_bot_reply(
                 messages.append({"role": "user", "content": "[HARD STEP LIMIT REACHED: Finish immediately with a clear answer without calling more tools.]"})
 
             d_think_id = f"{direct_stream_id}-think-{step}"
+            turn_streamed = False
 
             async def _on_d_reasoning(r_t: str, sid: str = d_think_id, s_num: int = step):
                 await _emit_bot_thinking_step(
@@ -2502,6 +3069,8 @@ async def run_direct_bot_reply(
                 )
 
             async def _on_d_token(dt: str):
+                nonlocal turn_streamed
+                turn_streamed = True
                 await _emit_bot_stream_delta(user_id, worker_session_id, direct_stream_id, dt, bot_handle)
 
             d_meta: dict = {}
@@ -2511,7 +3080,7 @@ async def run_direct_bot_reply(
                 variant=variant,
                 tools=allow_tools,
                 user_id=user_id,
-                on_token=_on_d_token if allow_tools is None else None,
+                on_token=_on_d_token,
                 on_reasoning=_on_d_reasoning,
                 meta_out=d_meta,
             )
@@ -2531,6 +3100,8 @@ async def run_direct_bot_reply(
                     sender_agent=bot_handle,
                 )
             if not tool_calls and not refusal_retried and step < max_steps and _looks_like_tool_refusal(text_out):
+                if turn_streamed:
+                    await _emit_bot_stream_reset(user_id, worker_session_id, direct_stream_id, bot_handle)
                 refusal_retried = True
                 messages.append({"role": "assistant", "content": text_out or "(false refusal)"})
                 messages.append({
@@ -2543,12 +3114,15 @@ async def run_direct_bot_reply(
                 continue
             if not tool_calls or step == max_steps:
                 final_reply = text_out.strip()
-                if allow_tools is None:
+                if turn_streamed:
                     streamed_direct = True
                 elif final_reply:
                     await _emit_bot_stream_delta(user_id, worker_session_id, direct_stream_id, final_reply, bot_handle)
                     streamed_direct = True
                 break
+
+            if turn_streamed:
+                await _emit_bot_stream_reset(user_id, worker_session_id, direct_stream_id, bot_handle)
 
             messages.append({"role": "assistant", "content": text_out or None, "tool_calls": tool_calls})
             tool_results = []
@@ -2572,7 +3146,23 @@ async def run_direct_bot_reply(
                     await _broadcast_bots_snapshot(user_id)
                     step_done = {**step_obj, "status": "success"}
                     await _emit_bot_thinking_step(user_id, worker_session_id, direct_stream_id, step_done, direct_steps, sender_agent=bot_handle, complete_prior=False)
-                    tool_results.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"status": "success"})})
+                    tool_results.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"status": "success", "todos": current_todos})})
+                elif fn == "message_peer_bot":
+                    peer_res = await _handle_inter_agent_message(
+                        user_id=user_id,
+                        sender_handle=bot_handle,
+                        target_handle=args.get("target_handle") or "@VoxKage",
+                        peer_msg=str(args.get("message") or ""),
+                        expect_reply=bool(args.get("expect_reply")),
+                        session_id=worker_session_id,
+                        origin_session_id=origin_session_id or worker_session_id,
+                        model_choice=chosen_model,
+                        variant=variant,
+                        depth=depth,
+                    )
+                    step_done = {**step_obj, "status": "failed" if peer_res.get("status") in ("error", "limit_reached") else "success"}
+                    await _emit_bot_thinking_step(user_id, worker_session_id, direct_stream_id, step_done, direct_steps, sender_agent=bot_handle, complete_prior=False)
+                    tool_results.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(peer_res)})
                 else:
                     _, out_str, _ = await execute_tool_call_v2(
                         tc=tc,
@@ -2584,12 +3174,37 @@ async def run_direct_bot_reply(
                         model_key=chosen_model,
                         tool_context=tool_context,
                     )
+                    raw_tool_outputs_for_word.append(out_str)
                     step_done = _finalize_step_from_tool_result(step_obj, fn, out_str)
                     await _emit_bot_thinking_step(user_id, worker_session_id, direct_stream_id, step_done, direct_steps, sender_agent=bot_handle, complete_prior=False)
                     tool_results.append({"role": "tool", "tool_call_id": tc_id, "content": out_str})
             messages.extend(tool_results)
+            if tool_context.get("created_files"):
+                accumulated_created_files.update(tool_context.get("created_files") or {})
+            if tool_context.get("deleted_files"):
+                accumulated_deleted_files.extend(tool_context.get("deleted_files") or [])
+    except asyncio.CancelledError:
+        final_reply = final_reply or "Task stopped by user."
     except Exception as exc:
         final_reply = f"Unable to complete response cleanly: {str(exc)}"
+
+    final_reply = _sync_code_and_word_fences(
+        final_reply or "",
+        accumulated_created_files,
+        accumulated_deleted_files,
+        raw_tool_outputs_for_word,
+    )
+    widget_tags: list[str] = []
+    for tk in ("chart_tag", "map_tag", "weather_tag", "timeline_tag", "flow_tag", "chemistry_tag", "calculator_tag"):
+        tv = tool_context.get(tk)
+        if tv and tv.split(" ", 1)[0] not in final_reply:
+            widget_tags.append(tv)
+    d_src_tag = _build_sources_tag_from_list(tool_context.get("consulted_sources") or [])
+    if d_src_tag:
+        final_reply = re.sub(r"<Sources[\s\S]*?\/>", "", final_reply, flags=re.IGNORECASE).strip()
+        widget_tags.append(d_src_tag)
+    if widget_tags:
+        final_reply = (final_reply.rstrip() + "\n\n" + "\n\n".join(widget_tags)).strip()
 
     direct_dur = max(0.3, round(time.monotonic() - direct_start, 2))
     for s in direct_steps:
@@ -2615,10 +3230,510 @@ async def run_direct_bot_reply(
         direct_dur,
     )
     await _emit_bot_stream_done(user_id, worker_session_id, direct_stream_id, direct_dur, direct_steps, bot_handle, final_reply or "Done.", message_id=(direct_row or {}).get("id"))
+    if tool_context.get("workspace") and (accumulated_created_files or accumulated_deleted_files):
+        await manager.broadcast_to_user(user_id, {
+            "type": "workspace_updated",
+            "session_id": worker_session_id,
+            "workspace_files": (tool_context["workspace"] or {}).get("files") or {},
+        })
     await _broadcast_session_messages(user_id, worker_session_id)
     fresh_bot = await asyncio.to_thread(get_user_bot, user_id, bot["id"])
     await _increment_unread_if_not_viewing(user_id, fresh_bot, worker_session_id)
     await _broadcast_bots_snapshot(user_id)
+    return final_reply or "Done."
+
+
+async def run_manager_peer_turn(
+    user_id: str,
+    session_id: str,
+    prompt: str,
+    model_override: str | None = None,
+    variant: str = "Max",
+    depth: int = 0,
+) -> str:
+    """Async @Manager reply when pinged directly by @VoxKage or a sibling bot via message_peer_bot."""
+    snapshot = await asyncio.to_thread(inspect_swarm_snapshot, user_id)
+    history = await asyncio.to_thread(get_session_messages, session_id)
+    active_model = model_override or "Auto Free"
+    stream_id = _new_stream_id("mgr-peer")
+    steps: list[dict] = [{
+        "id": f"{stream_id}-init",
+        "label": "@Manager reviewing incoming peer inquiry",
+        "shortLabel": "@Manager reviewing request...",
+        "type": "system",
+        "status": "success",
+    }]
+    start_ts = time.monotonic()
+    await _emit_bot_stream_start(user_id, session_id, stream_id, "@Manager", steps)
+
+    formatted_hist = sanitize_history_roles(
+        [{"role": m["role"], "content": m["content"], "sender_agent": m.get("sender_agent")} for m in history[-14:]],
+        responding_agent="@Manager",
+    )
+    sys_msg = (
+        f"{get_manager_system_prompt()}\n\n"
+        "You are replying asynchronously inside this shared thread to an inquiry from VoxKage or a sibling bot.\n"
+        "Use 'launch_swarm_mission' if delegation is required, 'cancel_active_missions' to stop tasks, 'inspect_bots_status' to inspect workers, or 'message_peer_bot(target_handle, message, expect_reply=...)' to respond directly to '@VoxKage' or sibling bots (strict 20-exchange cap).\n"
+        f"Live Swarm Snapshot:\n{json.dumps(snapshot, indent=2)}"
+    )
+    messages = [{"role": "system", "content": sys_msg}] + formatted_hist + [{"role": "user", "content": prompt}]
+
+    reply = ""
+    try:
+        for round_idx in range(1, 5):
+            allow_ctl = MANAGER_CONTROL_TOOLS if round_idx < 4 else None
+            meta_out: dict = {}
+
+            async def _on_tok(dt: str):
+                await _emit_bot_stream_delta(user_id, session_id, stream_id, dt, "@Manager")
+
+            text_out, tc_list = await _call_kilo_chat(
+                messages=messages,
+                model_key=active_model,
+                variant=variant,
+                tools=allow_ctl,
+                user_id=user_id,
+                on_token=_on_tok,
+                meta_out=meta_out,
+                use_semaphore=False,
+            )
+            if not tc_list or allow_ctl is None:
+                reply = (text_out or "").strip()
+                break
+
+            await _emit_bot_stream_reset(user_id, session_id, stream_id, "@Manager")
+            messages.append({"role": "assistant", "content": text_out or None, "tool_calls": tc_list})
+            res_msgs = []
+            for tc in tc_list:
+                fn = tc["function"]["name"]
+                tc_id = tc["id"]
+                try:
+                    c_args = json.loads(tc["function"]["arguments"] or "{}")
+                except Exception:
+                    c_args = {}
+                if fn == "inspect_bots_status":
+                    snap = await asyncio.to_thread(inspect_swarm_snapshot, user_id)
+                    res_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(snap)})
+                elif fn == "cancel_active_missions":
+                    c_res = await cancel_active_missions(user_id, mission_id=c_args.get("mission_id"), current_origin_session_id=session_id)
+                    res_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(c_res)})
+                elif fn == "launch_swarm_mission":
+                    goal_arg = str(c_args.get("goal") or prompt).strip()
+                    m_row = await asyncio.to_thread(create_agent_mission, user_id, session_id, goal_arg, active_model, variant)
+                    mgr_task = asyncio.create_task(
+                        run_manager_mission_orchestrator(
+                            user_id=user_id,
+                            mission_id=m_row["id"],
+                            origin_session_id=session_id,
+                            user_message=goal_arg,
+                            model_key=active_model,
+                            variant=variant,
+                            source="home",
+                        )
+                    )
+                    ACTIVE_MISSION_TASKS[m_row["id"]] = [mgr_task]
+                    res_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"status": "mission_launched", "mission_id": m_row["id"]})})
+                elif fn == "message_peer_bot":
+                    p_res = await _handle_inter_agent_message(
+                        user_id=user_id,
+                        sender_handle="@Manager",
+                        target_handle=c_args.get("target_handle") or "@VoxKage",
+                        peer_msg=str(c_args.get("message") or ""),
+                        expect_reply=bool(c_args.get("expect_reply")),
+                        session_id=session_id,
+                        origin_session_id=session_id,
+                        model_choice=active_model,
+                        variant=variant,
+                        depth=depth,
+                    )
+                    res_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(p_res)})
+                else:
+                    res_msgs.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"status": "unsupported"})})
+            messages.extend(res_msgs)
+    except asyncio.CancelledError:
+        reply = reply or "Task stopped."
+    except Exception as exc:
+        reply = f"Error coordinating @Manager response: {str(exc)}"
+
+    dur = max(0.2, round(time.monotonic() - start_ts, 2))
+    row = await asyncio.to_thread(log_message, session_id, "assistant", reply or "Acknowledged.", None, steps, dur)
+    await _emit_bot_stream_done(user_id, session_id, stream_id, dur, steps, "@Manager", reply or "Acknowledged.", message_id=(row or {}).get("id"))
+    await _broadcast_session_messages(user_id, session_id)
+    return reply or "Acknowledged."
+
+
+async def run_voxkage_background_turn(
+    user_id: str,
+    session_id: str,
+    user_message: str,
+    attachments: list | None = None,
+    model_override: str | None = None,
+    variant: str = "Max",
+    client_time: str | None = None,
+    plan_mode: bool = False,
+    editing_file: str | None = None,
+    skip_user_log: bool = False,
+    depth: int = 0,
+) -> str:
+    """
+    Durable HF Spaces background execution for standard @VoxKage conversations.
+    Survives browser reloads, session switches, phone locking, and temporary offline periods.
+    Replicates /prepare + multi-step tool loop + preview verification gate. Never sends Gmail emails.
+    """
+    from agent_loop import execute_tool_call_v2
+
+    stream_id = _new_stream_id("voxkage")
+    turn_start = time.monotonic()
+    steps_acc: list[dict] = []
+    chosen_model = model_override or "Auto Free"
+
+    await _emit_bot_stream_start(user_id, session_id, stream_id, None, steps_acc)
+    await _broadcast_session_messages(user_id, session_id)
+
+    payload = await build_voxkage_turn_payload(
+        session_id=session_id,
+        user_id=user_id,
+        query=user_message,
+        attachments=attachments,
+        model=chosen_model,
+        variant=variant,
+        skip_tools=False,
+        plan_mode=plan_mode,
+        editing_file=editing_file,
+        target_agent=None,
+        client_time=client_time,
+        log_user_msg=False,
+    )
+
+    messages = list(payload["messages"])
+    active_model_id = payload["model"]
+    tools = payload["tools"]
+    workspace = payload["workspace"] or {"files": {}, "deleted": []}
+    is_agentic = (variant or "Max").strip().upper() in {"HIGH", "XHIGH", "MAX"}
+    is_schedule_cmd = "/schedule" in (user_message or "")
+
+    tool_context = {
+        "web_search_called": False,
+        "consulted_sources": [],
+        "map_tag": None,
+        "weather_tag": None,
+        "chart_tag": None,
+        "flow_tag": None,
+        "chemistry_tag": None,
+        "timeline_tag": None,
+        "calculator_tag": None,
+        "workspace": workspace,
+        "_workspace_lock": asyncio.Lock(),
+    }
+
+    accumulated_created_files: dict[str, str] = {}
+    accumulated_deleted_files: list[str] = []
+    raw_tool_outputs_for_word: list[str] = []
+    current_todos: list[dict] = []
+    has_touched_web_files = False
+    preview_verified_dirty = False
+    final_content = ""
+    max_loop = 16
+
+    try:
+        for loop_idx in range(1, max_loop + 1):
+            allow_tools = tools if (is_agentic and not is_schedule_cmd and tools and loop_idx < max_loop) else None
+            think_id = f"{stream_id}-thought-{loop_idx}"
+            turn_streamed = False
+            latest_visible = ""
+
+            async def _on_reasoning(r_t: str, sid: str = think_id, step_num: int = loop_idx):
+                await _emit_bot_thinking_step(
+                    user_id,
+                    session_id,
+                    stream_id,
+                    {
+                        "id": sid,
+                        "label": "Reasoning & Strategy" if step_num == 1 else f"Thinking (Step {step_num})",
+                        "shortLabel": "VoxKage is thinking...",
+                        "type": "thought",
+                        "status": "pending",
+                        "thoughtText": r_t[-1500:],
+                    },
+                    steps_acc,
+                    sender_agent=None,
+                    complete_prior=False,
+                )
+
+            async def _on_token(delta_t: str):
+                nonlocal turn_streamed, latest_visible
+                turn_streamed = True
+                latest_visible += delta_t
+                await _emit_bot_stream_delta(user_id, session_id, stream_id, delta_t, None)
+                if "<task_list>" in latest_visible and "</task_list>" in latest_visible and not current_todos:
+                    m_tl = re.search(r"<task_list>([\s\S]*?)</task_list>", latest_visible, re.IGNORECASE)
+                    if m_tl:
+                        parsed_t: list[str] = []
+                        for ln in m_tl.group(1).splitlines():
+                            t_ln = ln.strip()
+                            if re.match(r"^-\s*\[(?: |x|/)\]", t_ln, re.IGNORECASE):
+                                parsed_t.append(re.sub(r"^-\s*\[(?: |x|/)\]\s*", "", t_ln, flags=re.IGNORECASE).strip())
+                        if parsed_t:
+                            current_todos[:] = _build_todo_list(parsed_t, active_idx=1)
+                            await _broadcast_session_tasks(user_id, session_id, current_todos)
+
+            meta_out: dict = {}
+            text_out, tool_calls = await _call_kilo_chat(
+                messages=messages,
+                model_key=active_model_id,
+                variant=variant,
+                tools=allow_tools,
+                user_id=user_id,
+                on_token=_on_token,
+                on_reasoning=_on_reasoning,
+                meta_out=meta_out,
+                use_semaphore=False,
+            )
+
+            if meta_out.get("reasoning"):
+                await _emit_bot_thinking_step(
+                    user_id,
+                    session_id,
+                    stream_id,
+                    {
+                        "id": think_id,
+                        "label": "Reasoning & Strategy" if loop_idx == 1 else f"Thinking (Step {loop_idx})",
+                        "type": "thought",
+                        "status": "success",
+                        "thoughtText": meta_out["reasoning"][-1500:],
+                    },
+                    steps_acc,
+                    sender_agent=None,
+                )
+
+            if not tool_calls:
+                if has_touched_web_files and preview_verified_dirty and loop_idx < max_loop - 1:
+                    raw_map = {
+                        k: v.get("code", "")
+                        for k, v in ((tool_context.get("workspace") or {}).get("files") or {}).items()
+                        if isinstance(v, dict)
+                    }
+                    entry_f = next(
+                        (k for k in raw_map if k.lower().endswith((".html", ".htm", ".tsx", ".jsx"))),
+                        "",
+                    )
+                    gate_step_id = f"verify-gate-{loop_idx}-{stream_id}"
+                    await _emit_bot_thinking_step(
+                        user_id,
+                        session_id,
+                        stream_id,
+                        {
+                            "id": gate_step_id,
+                            "label": "Verifying live syntax & preview health...",
+                            "shortLabel": "Checking preview errors...",
+                            "status": "pending",
+                            "type": "code",
+                            "toolName": "verify_preview",
+                        },
+                        steps_acc,
+                        sender_agent=None,
+                    )
+                    syn_tc = {
+                        "id": gate_step_id,
+                        "type": "function",
+                        "function": {"name": "verify_preview", "arguments": json.dumps({"entry_file": entry_f})},
+                    }
+                    _, gate_out, _ = await execute_tool_call_v2(
+                        tc=syn_tc,
+                        user_id=user_id,
+                        session_id=session_id,
+                        client_websocket=None,
+                        manager_ref=manager,
+                        client_time=client_time or datetime.now().isoformat(),
+                        model_key=active_model_id,
+                        tool_context=tool_context,
+                    )
+                    gate_ok = True
+                    gate_errs: list[str] = []
+                    try:
+                        g_parsed = json.loads(gate_out or "{}")
+                        gate_ok = bool(g_parsed.get("runtime_verified", True))
+                        gate_errs = [str(e) for e in (g_parsed.get("errors") or []) if e]
+                    except Exception:
+                        pass
+                    await _emit_bot_thinking_step(
+                        user_id,
+                        session_id,
+                        stream_id,
+                        {
+                            "id": gate_step_id,
+                            "label": "Verified live preview" if gate_ok else "Preview check detected errors",
+                            "status": "success" if gate_ok else "failed",
+                            "type": "code",
+                            "toolName": "verify_preview",
+                            "thoughtText": "\n".join(gate_errs) if gate_errs else "0 syntax/console errors.",
+                        },
+                        steps_acc,
+                        sender_agent=None,
+                        complete_prior=False,
+                    )
+                    if not gate_ok and gate_errs:
+                        if turn_streamed:
+                            await _emit_bot_stream_reset(user_id, session_id, stream_id, None)
+                        messages.append({"role": "assistant", "content": text_out or ""})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                f"[AUTOMATED RUNTIME CHECK FAILED for {entry_f or 'workspace'} — FIX BEFORE PRESENTING]\n"
+                                f"- {chr(10).join(gate_errs)}\n"
+                                "Fix every error with update_code_file, re-run verify_code_file and verify_preview until clean, then present your concise final reply."
+                            ),
+                        })
+                        continue
+                    preview_verified_dirty = False
+
+                final_content = text_out.strip() or (meta_out.get("reasoning") or "").strip()
+                if not turn_streamed and final_content:
+                    await _emit_bot_stream_delta(user_id, session_id, stream_id, final_content, None)
+                break
+
+            if turn_streamed:
+                await _emit_bot_stream_reset(user_id, session_id, stream_id, None)
+
+            # Emit pending tool steps first
+            for tc in tool_calls:
+                fn = tc["function"]["name"]
+                tc_id = tc["id"]
+                try:
+                    t_args = json.loads(tc["function"]["arguments"] or "{}")
+                except Exception:
+                    t_args = {}
+                step_obj = _step_from_tool_call(tc_id, fn, t_args, "VoxKage")
+                await _emit_bot_thinking_step(user_id, session_id, stream_id, step_obj, steps_acc, sender_agent=None, complete_prior=False)
+
+            messages.append({"role": "assistant", "content": text_out or None, "tool_calls": tool_calls})
+
+            async def _run_one_tool(tc: dict):
+                fn = tc["function"]["name"]
+                tc_id = tc["id"]
+                try:
+                    t_args = json.loads(tc["function"]["arguments"] or "{}")
+                except Exception:
+                    t_args = {}
+
+                if fn == "message_peer_bot":
+                    p_res = await _handle_inter_agent_message(
+                        user_id=user_id,
+                        sender_handle="@VoxKage",
+                        target_handle=t_args.get("target_handle") or "@Manager",
+                        peer_msg=str(t_args.get("message") or ""),
+                        expect_reply=bool(t_args.get("expect_reply")),
+                        session_id=session_id,
+                        origin_session_id=session_id,
+                        model_choice=chosen_model,
+                        variant=variant,
+                        depth=depth,
+                    )
+                    return tc_id, json.dumps(p_res), p_res.get("status") not in ("error", "limit_reached"), fn, t_args
+                elif fn == "update_task_list":
+                    current_todos[:] = _apply_todo_progress(
+                        current_todos,
+                        new_tasks=t_args.get("tasks"),
+                        completed_tasks=t_args.get("completed_tasks"),
+                        current_task=t_args.get("current_task"),
+                    )
+                    await _broadcast_session_tasks(user_id, session_id, current_todos)
+                    return tc_id, json.dumps({"status": "success", "todos": current_todos}), True, fn, t_args
+                else:
+                    _, out_str, ok = await execute_tool_call_v2(
+                        tc=tc,
+                        user_id=user_id,
+                        session_id=session_id,
+                        client_websocket=None,
+                        manager_ref=manager,
+                        client_time=client_time or datetime.now().isoformat(),
+                        model_key=active_model_id,
+                        tool_context=tool_context,
+                    )
+                    return tc_id, out_str, ok, fn, t_args
+
+            batch_results = await asyncio.gather(*[_run_one_tool(tc) for tc in tool_calls])
+            for tc_id, out_str, _, fn, t_args in batch_results:
+                if fn == "verify_preview":
+                    try:
+                        vp = json.loads(out_str or "{}")
+                        if vp.get("runtime_verified"):
+                            preview_verified_dirty = False
+                    except Exception:
+                        pass
+                raw_tool_outputs_for_word.append(out_str)
+                base_step = _step_from_tool_call(tc_id, fn, t_args, "VoxKage")
+                done_step = _finalize_step_from_tool_result(base_step, fn, out_str)
+                await _emit_bot_thinking_step(user_id, session_id, stream_id, done_step, steps_acc, sender_agent=None, complete_prior=False)
+                messages.append({"role": "tool", "tool_call_id": tc_id, "content": out_str})
+
+            c_files = tool_context.get("created_files") or {}
+            d_files = tool_context.get("deleted_files") or []
+            if c_files or d_files:
+                for fn_k, fc_v in c_files.items():
+                    accumulated_created_files[fn_k] = fc_v
+                    if fn_k.lower().endswith((".html", ".htm", ".js", ".jsx", ".ts", ".tsx", ".css")):
+                        has_touched_web_files = True
+                        preview_verified_dirty = True
+                for d_k in d_files:
+                    accumulated_created_files.pop(d_k, None)
+                    accumulated_deleted_files.append(d_k)
+                await manager.broadcast_to_user(user_id, {
+                    "type": "workspace_updated",
+                    "session_id": session_id,
+                    "workspace_files": (tool_context.get("workspace") or {}).get("files") or {},
+                })
+                tool_context["created_files"] = {}
+                tool_context["deleted_files"] = []
+
+    except asyncio.CancelledError:
+        final_content = (final_content or latest_visible or "Generation stopped.").strip()
+    except Exception as exc:
+        final_content = f"[System Error: {str(exc)}]"
+    finally:
+        if ACTIVE_SESSION_TASKS.get(session_id) is asyncio.current_task():
+            ACTIVE_SESSION_TASKS.pop(session_id, None)
+
+    final_content = re.sub(r"<task_list>[\s\S]*?</task_list>", "", final_content or "", flags=re.IGNORECASE).strip()
+    final_content = _sync_code_and_word_fences(
+        final_content,
+        accumulated_created_files,
+        accumulated_deleted_files,
+        raw_tool_outputs_for_word,
+    )
+    widget_append: list[str] = []
+    for tk in ("map_tag", "weather_tag", "chart_tag", "flow_tag", "chemistry_tag", "timeline_tag", "calculator_tag"):
+        tv = tool_context.get(tk)
+        if tv and tv.split(" ", 1)[0] not in final_content:
+            widget_append.append(tv)
+    src_tag = _build_sources_tag_from_list(tool_context.get("consulted_sources") or [])
+    if src_tag:
+        final_content = re.sub(r"<Sources[\s\S]*?\/>", "", final_content, flags=re.IGNORECASE).strip()
+        widget_append.append(src_tag)
+    if widget_append:
+        final_content = (final_content.rstrip() + "\n\n" + "\n\n".join(widget_append)).strip()
+
+    dur = max(0.2, round(time.monotonic() - turn_start, 2))
+    for s in steps_acc:
+        if s.get("status") == "pending":
+            s["status"] = "success"
+
+    if current_todos:
+        done_todos = [dict(t, status="completed") for t in current_todos]
+        await _broadcast_session_tasks(user_id, session_id, done_todos)
+
+    row = await asyncio.to_thread(
+        log_message,
+        session_id,
+        "assistant",
+        final_content or "Done.",
+        None,
+        steps_acc,
+        dur,
+    )
+    await _emit_bot_stream_done(user_id, session_id, stream_id, dur, steps_acc, None, final_content or "Done.", message_id=(row or {}).get("id"))
+    await _broadcast_session_messages(user_id, session_id)
+    return final_content or "Done."
 
 
 def inspect_swarm_snapshot(user_id: str, exclude_mission_id: str | None = None) -> dict:
@@ -2950,6 +4065,19 @@ async def query_manager_from_voxkage(
                 elif fn == "inspect_bots_status":
                     fresh_snap = await asyncio.to_thread(inspect_swarm_snapshot, user_id)
                     ctl_results.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(fresh_snap)})
+                elif fn == "message_peer_bot":
+                    peer_res = await _handle_inter_agent_message(
+                        user_id=user_id,
+                        sender_handle="@Manager",
+                        target_handle=c_args.get("target_handle") or "@VoxKage",
+                        peer_msg=str(c_args.get("message") or ""),
+                        expect_reply=bool(c_args.get("expect_reply")),
+                        session_id=target_sid,
+                        origin_session_id=target_sid,
+                        model_choice=active_model,
+                        variant=active_variant,
+                    )
+                    ctl_results.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(peer_res)})
                 else:
                     ctl_results.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps({"status": "error", "error": "Unsupported tool"})})
             messages.extend(ctl_results)

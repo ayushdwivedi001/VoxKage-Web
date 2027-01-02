@@ -23,6 +23,7 @@ export interface BotSessionRecord {
   is_scheduled?: boolean;
   bot_id?: string | null;
   has_manager?: boolean;
+  participating_bots?: string[];
 }
 
 interface BotSessionsDrawerProps {
@@ -97,13 +98,23 @@ export default function BotSessionsDrawer({
   );
 
   const directSessions = useMemo(
-    () => filteredSessions.filter((s) => !s.is_starred && Boolean(s.bot_id)),
-    [filteredSessions]
+    () => filteredSessions.filter((s) => !s.is_starred && s.bot_id === botHandle),
+    [filteredSessions, botHandle]
   );
 
   const sharedHomeSessions = useMemo(
-    () => filteredSessions.filter((s) => !s.is_starred && !s.bot_id && Boolean(s.has_manager)),
-    [filteredSessions]
+    () =>
+      filteredSessions.filter((s) => {
+        if (s.is_starred || s.bot_id) return false;
+        if (botHandle === "@Manager") {
+          return (
+            Boolean(s.has_manager) ||
+            (Array.isArray(s.participating_bots) && s.participating_bots.includes("@Manager"))
+          );
+        }
+        return Array.isArray(s.participating_bots) && s.participating_bots.includes(botHandle);
+      }),
+    [filteredSessions, botHandle]
   );
 
   if (!isOpen) return null;

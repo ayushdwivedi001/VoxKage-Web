@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
-import { mapDbMessageToUi, Message, WorkspaceFileEntry } from "@/lib/chatHelpers";
+import { mapDbMessageToUi, mergeActiveStreamIntoMessages, Message, WorkspaceFileEntry } from "@/lib/chatHelpers";
 import {
   fetchSessions,
   fetchSessionMessages,
@@ -291,9 +291,16 @@ export default function useChatSessions({
     }
 
     try {
-      const { messages: history, workspaceFiles: loadedWsFiles, contextPercent: loadedPercent } =
-        await fetchSessionMessages(sessionId);
-      const mapped = history.map(mapDbMessageToUi);
+      const {
+        messages: history,
+        workspaceFiles: loadedWsFiles,
+        contextPercent: loadedPercent,
+        activeStream,
+      } = await fetchSessionMessages(sessionId);
+      const mapped = mergeActiveStreamIntoMessages(
+        history.map(mapDbMessageToUi),
+        activeStream
+      );
       setMessagesCache((prev) => ({ ...prev, [sessionId]: mapped }));
       setCurrentSessionId((prevId) => {
         if (prevId === sessionId) {
